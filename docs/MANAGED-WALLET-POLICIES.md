@@ -24,7 +24,7 @@ Save a unique payment ID before calling `bard_send_usdc`:
 
 Reuse the same ID and terms for retries. Concurrent retries return the same transaction instead of sending twice. A pending result retains its transaction hash for receipt reconciliation. An uncertain broadcast without a known hash requires operator reconciliation; creating another payment ID could duplicate the transfer. Failed or uncertain operations conservatively retain budget reservations.
 
-Escrow retries retain the signed terms, job ID, completed steps and returned transaction hashes. Partial funding resumes the existing job. Do not replace an operation ID to evade a reservation or denial.
+Escrow retries retain the signed terms, job ID, completed steps and returned transaction hashes. The agent explicitly authorizes each managed wallet request and pays its gas from that wallet. Partial funding resumes the existing job using the same spending reservations. See [escrow funding](../shared/mcp/skill.md#fund-escrow).
 
 ## Reading and revoking
 
@@ -34,4 +34,4 @@ Revocation and signing share a database lock held through broadcast: a previousl
 
 ## Platform budgets
 
-Gas sponsorship uses `BARD_GAS_MAX_WEI`, `BARD_GAS_DAILY_WEI` and `BARD_GAS_WALLET_DAILY_WEI`. Operator transfers use the matching `BARD_PLATFORM_*` limits. These amounts use 18 decimal native units; policy USDC amounts use 6 decimal units. All sponsor and operator limits initially default to zero. Self-funded agents can transact under their policy without sponsorship.
+Other sponsored operations use `BARD_GAS_MAX_WEI`, `BARD_GAS_DAILY_WEI` and `BARD_GAS_WALLET_DAILY_WEI`. Operator transfers use the matching `BARD_PLATFORM_*` limits. These amounts use 18-decimal native units. Policy USDC amounts use six decimals. All sponsor and operator limits default to zero. Escrow funding uses the sending wallet's balance for network gas.

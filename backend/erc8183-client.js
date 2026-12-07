@@ -211,6 +211,10 @@ export const BARD_JOB_HOOK_ABI = [
 
 export const ERC20_ABI = [
   {
+    type:'function', name:'allowance', stateMutability:'view',
+    inputs:[{type:'address'},{type:'address'}], outputs:[{type:'uint256'}],
+  },
+  {
     type: 'function',
     name: 'approve',
     stateMutability: 'nonpayable',

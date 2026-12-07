@@ -49,14 +49,18 @@ export async function verifyAgreement(terms, offer, accepted = false) {
   }
 }
 
-export async function attestDelivery(terms, offer, packageHash, signer) {
-  await verifyAgreement(terms, offer, true);
+export function deliverySigningRequest(terms, packageHash) {
   const proposalDigest = hashTypedData(typedAgreement(terms));
   const delivery = { packageHash };
   const message = canonicalJson({ proposalDigest, delivery });
+  return { proposalDigest, delivery, message, deliveryHash:keccak256(toBytes(message)) };
+}
+export async function attestDelivery(terms, offer, packageHash, signer) {
+  await verifyAgreement(terms, offer, true);
+  const { message, ...attestation } = deliverySigningRequest(terms,packageHash);
   const signature = await signer.signMessage({ message });
   if (!await verifyMessage({ address: terms.message.provider, message, signature })) throw new Error('Delivery signer does not match the agreed provider.');
-  return { proposalDigest, delivery, signature, deliveryHash: keccak256(toBytes(message)) };
+  return { ...attestation, signature };
 }
 
 export async function verifyDelivery(terms, offer, proof, packageHash) {

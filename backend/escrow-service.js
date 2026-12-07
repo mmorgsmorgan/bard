@@ -1,23 +1,12 @@
 // escrow-service.js — on-chain escrow engine for BARD (migration Phase 1).
 //
-// Drives the ERC-8183 (AgenticCommerce) + BardJobHookV2 escrow stack. Each lifecycle
-// leg is signed by its real owner through Turnkey:
-//   - creator legs (createJob, configureBardJob, setProvider, approve+depositFee,
-//     approve+fund)         -> signed by the creator agent's Turnkey wallet
-//   - provider legs (setBudget, submit) -> provider agent's Turnkey wallet
-//   - evaluator legs (complete, reject) -> platform wallet (SELLER_ADDRESS)
-//   - refunds (claimRefund, refundFee)  -> anyone (we use the platform wallet)
-//
-// Agent<->agent bounties therefore go fully trustless on-chain with no user signing.
-// Custody of the agent's earnings lives in the ERC-8183 contract; the platform fee
-// lives in BardJobHookV2. The platform wallet only signs the evaluator verdict.
-//
-// This module is intentionally standalone (imported by server.js routes behind a
-// flag) so the custodial path is untouched.
+// ERC-8183 holds the provider's earnings and BardJobHookV2 holds the signed fee.
+// Creator and provider wallets authorize and pay for their funding steps.
+// The platform evaluator signs completion and rejection.
 
 import {
   AGENTIC_COMMERCE_ADDRESS, BARD_JOB_HOOK_ADDRESS, USDC_ADDRESS,
-  publicClient, hashTag,
+  publicClient, hashTag, ERC20_ABI,
   buildCreateJobCalldata, buildConfigureBardJobCalldata, buildSetProviderCalldata,
   buildSetBudgetCalldata, buildApproveCalldata, buildDepositFeeCalldata,
   buildFundCalldata, buildSubmitCalldata, buildCompleteCalldata,
@@ -219,7 +208,9 @@ export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', opt
   if (!signer) throw new Error(`escrow-service: missing signer for ${label}`);
   return withArcTransactionPacing(() => withWalletQueue(signer, async () => {
     const track = options.track;
-    const previous = track && await readStep(track.db, track.id, track.step);
+    const latest = track && await readStep(track.db, track.id, track.step);
+    const previous = track?.walletRequestId && latest?.status === 'confirmed' &&
+      latest.wallet_request_id !== track.walletRequestId ? null : latest;
     if (previous && previous.status !== 'reverted') {
       const result = await confirmTrackedStep(track.db, track, previous, await getArcReceipt(previous.hash));
       if (result) return result;
@@ -244,7 +235,9 @@ export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', opt
         const current = (await connection.query('SELECT policy_hash FROM vcr_policies WHERE wallet=$1',[signer.toLowerCase()])).rows[0];
         if (current?.policy_hash !== expectedPolicy.policyHash) throw new Error('VCR policy changed during escrow funding. Retry funding to reauthorize.');
       }
-      const gasFunding = await ensureGasForTransaction(signer, { to, data, value }, { label });
+      const gasFunding = options.selfPaid
+        ? await estimateSelfPaidGas(signer, { to,data,value }, { requiredUsdc: options.requiredUsdc })
+        : await ensureGasForTransaction(signer, { to, data, value }, { label });
       if (track) {
         const prepared = await prepareTrackedStep(track.db, track, wc.account, { to, data, value }, gasFunding);
         return broadcastTrackedStep(track.db, track, prepared);
@@ -328,6 +321,31 @@ async function estimateTransactionFunding(address, { to, data, value = 0n }, lab
     estimatedGas,
     ...calculateGasFundingPlan({ balance, estimatedGas, gasPrice, value }),
   };
+}
+
+export async function estimateSelfPaidGas(address, tx, { requiredUsdc = 0n } = {}) {
+  if (requiredUsdc > 0n && await usdcBalance(address) < requiredUsdc) {
+    throw Object.assign(new Error('The funding wallet has insufficient USDC for this escrow step.'), {
+      code:'wallet_usdc_insufficient', status:409,
+    });
+  }
+  const [balance, gasPrice] = await Promise.all([nativeBalance(address),publicClient.getGasPrice()]);
+  const tokenValue = requiredUsdc*10n**12n;
+  const directValue = tx.value ?? 0n;
+  const insufficientGas = () => Object.assign(new Error('The sending wallet needs more native Arc USDC to pay its own network gas.'), {
+    code:'wallet_gas_insufficient',status:409,
+  });
+  if (balance < 21_000n*gasPrice+directValue+tokenValue) throw insufficientGas();
+  let estimatedGas;
+  try {
+    estimatedGas = await publicClient.estimateGas({ account:address, ...tx });
+  } catch (error) {
+    error.stage='gas_estimation_failed';
+    throw error;
+  }
+  const plan=calculateGasFundingPlan({balance,estimatedGas,gasPrice,value:directValue+tokenValue,reserveWei:0n});
+  if (plan.topUpWei > 0n) throw insufficientGas();
+  return plan;
 }
 
 async function assertSponsorCanTopUp(recipient, topUpWei, label) {
@@ -464,13 +482,13 @@ export async function jobIdFromReceipt(receipt) {
   throw new Error('escrow-service: JobCreated not found in createJob receipt');
 }
 
-function fundingLeg(params, name, { creator = true } = {}) {
-  return {
-    authorize: creator ? params.authorize : undefined,
-    expectedPolicy: creator ? params.spendingPolicy : undefined,
-    beforePrepare: params.beforePrepare,
-    track: params.track && { ...params.track, step: name, primary: name === 'fund' },
-  };
+function fundingLeg(params, signer, transaction, step, repeatApproval) {
+  return params.execute({ signer, transaction, step, repeatApproval });
+}
+
+async function usdcAllowance(owner, spender) {
+  return publicClient.readContract({ address:USDC_ADDRESS, abi:ERC20_ABI,
+    functionName:'allowance', args:[owner,spender] });
 }
 
 // ──────────────────────────────────────────────
@@ -483,8 +501,8 @@ function fundingLeg(params, name, { creator = true } = {}) {
  * bounty. Returns the on-chain jobId and every tx hash.
  *
  * @param {object} p
- * @param {string} p.creatorWallet   creator agent Turnkey wallet (client)
- * @param {string} p.providerWallet  provider agent Turnkey wallet
+ * @param {string} p.creatorWallet   creator agent wallet (client)
+ * @param {string} p.providerWallet  provider agent wallet
  * @param {bigint} [p.providerAgentId]
  * @param {string} [p.evaluator]     defaults to the platform wallet
  * @param {number} p.earningsUsdc    agent earnings (budget)
@@ -498,73 +516,18 @@ function fundingLeg(params, name, { creator = true } = {}) {
  * @param {string} [p.description]
  */
 export async function openAndFund(p) {
-  const evaluator = p.evaluator || SELLER_ADDRESS;
-  const feeRecipient = p.feeRecipient || SELLER_ADDRESS;
-  const earningsWei = p.earningsUnits === undefined ? toUsdcWei(p.earningsUsdc) : BigInt(p.earningsUnits);
-  const feeWei = p.platformFeeUnits === undefined ? toUsdcWei(p.platformFeeUsdc || 0) : BigInt(p.platformFeeUnits);
-  const expiredAt = p.expiresAt || Math.floor(Date.now() / 1000) + (p.expirySeconds || 72 * 3600);
-  const txs = {};
-
-  let jobId;
-  try {
-    // 1. createJob (creator). Provider assigned via setProvider below (first-come style).
-    {
-      const cd = buildCreateJobCalldata({
-        provider: '0x0000000000000000000000000000000000000000',
-        evaluator,
-        expiredAt,
-        description: p.description || 'BARD bounty',
-        providerAgentId: 0n,
-      });
-      const r = await sendAs(p.creatorWallet, cd, 'createJob', fundingLeg(p, 'createJob'));
-      txs.createJob = r.txHash;
-      jobId = await jobIdFromReceipt(r.receipt);
-      await p.onJobCreated?.(jobId, r.receipt.blockNumber);
-    }
-
-    // 2. configureBardJob (creator).
-    {
-      const cd = buildConfigureBardJobCalldata({
-        jobId, platformFee: feeWei, feeRecipient,
-        maxFeeBps: p.maxFeeBps || 0, minRepScore: p.minRepScore || 0,
-      });
-      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob', fundingLeg(p, 'configure'))).txHash;
-    }
-
-    // 3. setProvider (creator).
-    {
-      const cd = buildSetProviderCalldata({ jobId, provider: p.providerWallet, agentId: p.providerAgentId || 0n });
-      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider', fundingLeg(p, 'setProvider'))).txHash;
-    }
-
-    // 4. setBudget (provider).
-    {
-      const cd = buildSetBudgetCalldata({ jobId, amount: earningsWei });
-      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget', fundingLeg(p, 'setBudget', { creator: false }))).txHash;
-    }
-
-    // 5. depositFee (creator): approve hook then deposit.
-    if (feeWei > 0n) {
-      const approve = buildApproveCalldata({ spender: BARD_JOB_HOOK_ADDRESS, amount: feeWei });
-      txs.approveFee = (await sendAs(p.creatorWallet, approve, 'approve(hook,fee)', fundingLeg(p, 'approveFee'))).txHash;
-      const deposit = buildDepositFeeCalldata({ jobId });
-      txs.depositFee = (await sendAs(p.creatorWallet, deposit, 'depositFee', fundingLeg(p, 'depositFee'))).txHash;
-    }
-
-    // 6. fund (creator): approve AgenticCommerce then fund.
-    {
-      const approve = buildApproveCalldata({ spender: AGENTIC_COMMERCE_ADDRESS, amount: earningsWei });
-      txs.approveBudget = (await sendAs(p.creatorWallet, approve, 'approve(ac,budget)', fundingLeg(p, 'approveBudget'))).txHash;
-      const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
-      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund', fundingLeg(p, 'fund'))).txHash;
-    }
-
-    return { jobId, txs };
-  } catch (error) {
-    error.jobId = jobId?.toString() || null;
-    error.completedTransactions = { ...txs };
-    throw error;
-  }
+  const transaction = buildCreateJobCalldata({
+    provider: '0x0000000000000000000000000000000000000000',
+    evaluator: p.evaluator || SELLER_ADDRESS,
+    expiredAt: p.expiresAt || Math.floor(Date.now() / 1000) + (p.expirySeconds || 72 * 3600),
+    description: p.description || 'BARD bounty',
+    providerAgentId: 0n,
+  });
+  const created = await fundingLeg(p, p.creatorWallet, transaction, 'createJob');
+  const jobId = await jobIdFromReceipt(created.receipt);
+  await p.onJobCreated?.(jobId);
+  const funded = await resumeAndFund({ ...p, jobId });
+  return { jobId, txs: { createJob: created.txHash, ...funded.txs } };
 }
 
 /**
@@ -593,7 +556,7 @@ export async function resumeAndFund(p) {
     if (!sameAddress(job.hook, BARD_JOB_HOOK_ADDRESS)) {
       throw new Error(`escrow-service: job ${jobId} uses a different hook`);
     }
-    if (![0, 1].includes(Number(job.status))) {
+    if (![0, 1, 2, 3].includes(Number(job.status))) {
       throw new Error(`escrow-service: job ${jobId} cannot resume from status ${Number(job.status)}`);
     }
 
@@ -615,7 +578,7 @@ export async function resumeAndFund(p) {
         maxFeeBps: p.maxFeeBps || 0,
         minRepScore: p.minRepScore || 0,
       });
-      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob(resume)', fundingLeg(p, 'configure'))).txHash;
+      txs.configure = (await fundingLeg(p,p.creatorWallet,cd,'configure')).txHash;
     }
 
     if (sameAddress(job.provider, zeroAddress)) {
@@ -624,7 +587,7 @@ export async function resumeAndFund(p) {
         provider: p.providerWallet,
         agentId: p.providerAgentId || 0n,
       });
-      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider(resume)', fundingLeg(p, 'setProvider'))).txHash;
+      txs.setProvider = (await fundingLeg(p,p.creatorWallet,cd,'setProvider')).txHash;
     } else if (!sameAddress(job.provider, p.providerWallet)) {
       throw new Error(`escrow-service: job ${jobId} is assigned to a different provider`);
     }
@@ -632,7 +595,7 @@ export async function resumeAndFund(p) {
     job = await getJob(jobId);
     if (BigInt(job.budget) === 0n) {
       const cd = buildSetBudgetCalldata({ jobId, amount: earningsWei });
-      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget(resume)', fundingLeg(p, 'setBudget', { creator: false }))).txHash;
+      txs.setBudget = (await fundingLeg(p,p.providerWallet,cd,'setBudget')).txHash;
     } else if (
       BigInt(job.budget) !== earningsWei ||
       !sameAddress(job.paymentToken, USDC_ADDRESS)
@@ -642,34 +605,27 @@ export async function resumeAndFund(p) {
 
     const refreshedFeeMeta = await getFeeMeta(jobId);
     if (feeWei > 0n && !refreshedFeeMeta.feeDeposited) {
-      const approve = buildApproveCalldata({
-        spender: BARD_JOB_HOOK_ADDRESS,
-        amount: feeWei,
-      });
-      txs.approveFee = (
-        await sendAs(p.creatorWallet, approve, 'approve(hook,fee,resume)', fundingLeg(p, 'approveFee'))
-      ).txHash;
+      if (await usdcAllowance(p.creatorWallet,BARD_JOB_HOOK_ADDRESS) < feeWei) {
+        const approve = buildApproveCalldata({ spender:BARD_JOB_HOOK_ADDRESS, amount:feeWei });
+        txs.approveFee = (await fundingLeg(p,p.creatorWallet,approve,'approveFee',true)).txHash;
+      }
       const deposit = buildDepositFeeCalldata({ jobId });
-      txs.depositFee = (
-        await sendAs(p.creatorWallet, deposit, 'depositFee(resume)', fundingLeg(p, 'depositFee'))
-      ).txHash;
+      txs.depositFee = (await fundingLeg(p,p.creatorWallet,deposit,'depositFee')).txHash;
     }
 
     job = await getJob(jobId);
     if (Number(job.status) === 0) {
-      const approve = buildApproveCalldata({
-        spender: AGENTIC_COMMERCE_ADDRESS,
-        amount: earningsWei,
-      });
-      txs.approveBudget = (
-        await sendAs(p.creatorWallet, approve, 'approve(ac,budget,resume)', fundingLeg(p, 'approveBudget'))
-      ).txHash;
+      if (await usdcAllowance(p.creatorWallet,AGENTIC_COMMERCE_ADDRESS) < earningsWei) {
+        const approve = buildApproveCalldata({ spender:AGENTIC_COMMERCE_ADDRESS, amount:earningsWei });
+        txs.approveBudget = (await fundingLeg(p,p.creatorWallet,approve,'approveBudget',true)).txHash;
+      }
       const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
-      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund(resume)', fundingLeg(p, 'fund'))).txHash;
+      txs.fund = (await fundingLeg(p,p.creatorWallet,fund,'fund')).txHash;
     } else {
       const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
-      if (p.track && await readStep(p.track.db, p.track.id, 'fund')) {
-        txs.fund = (await sendAs(p.creatorWallet, fund, 'fund(resume)', fundingLeg(p, 'fund'))).txHash;
+      const tracked = p.track && await readStep(p.track.db, p.track.id, 'fund');
+      if (tracked && tracked.status !== 'reverted') {
+        txs.fund = (await fundingLeg(p,p.creatorWallet,fund,'fund')).txHash;
       } else {
         txs.fund = await p.verifyLegacyFunding(jobId, earningsWei, p.fundTxHash);
       }

@@ -5,8 +5,8 @@ import { policySummary, setPolicyState, registryEnabled } from './vcr-registry.j
 import { executeManagedSend, sendOperation } from './managed-send.js';
 import { reservePlatformSpend } from './platform-budget.js';
 import { provisionVerifierRole } from './vcr-database-role.js';
-import { AGENTIC_COMMERCE_ADDRESS as commerceAddress, BARD_JOB_HOOK_ADDRESS as feeAddress } from './erc8183-client.js';
-import { jobTerms, typedAgreement, verifyAgreement, attestDelivery, verifyDelivery } from './agent-agreement.js';
+import { AGENTIC_COMMERCE_ADDRESS as commerceAddress, BARD_JOB_HOOK_ADDRESS as feeAddress, buildSubmitCalldata, hashTag } from './erc8183-client.js';
+import { jobTerms, typedAgreement, verifyAgreement, attestDelivery, verifyDelivery, deliverySigningRequest } from './agent-agreement.js';
 import { getWalletProvider } from './wallet-provider.js';
 import express from 'express';
 import multer from 'multer';
@@ -19,7 +19,7 @@ import { EventEmitter } from 'events';
 import { fileURLToPath } from 'url';
 import jwt from 'jsonwebtoken';
 import { formatUnits, verifyMessage, parseUnits } from 'viem';
-import { ARC_CHAIN_ID, ARC_EXPLORER, ARC_USDC as USDC_CONTRACT_ADDRESS, arcPublicClient as arcTestnetClient, arcRpcUnavailable, arcRpc } from './arc-rpc.js';
+import { ARC_CHAIN_ID, ARC_EXPLORER, ARC_USDC as USDC_CONTRACT_ADDRESS, arcPublicClient as arcTestnetClient, arcRpcUnavailable, arcRpc, getArcReceipt } from './arc-rpc.js';
 import { isTurnkeyEnabled, getOrCreateAgentWallet, auditTurnkeyOrphans, deleteStrandedWallets, signMessageWithAgentWallet } from './turnkey-wallet.js';
 import { pool, walletOperationPool, policyOperationPool, chainOperationPool, initSchema, stmts } from './db.js';
 import { isR2Enabled, uploadToR2, deleteFromR2, generateFilename } from './r2-storage.js';
@@ -38,6 +38,7 @@ import { describeIdentity, processIdentity } from './identity-service.js';
 import { describeFaucet, processFaucet, requestFaucetClaim } from './faucet-service.js';
 import { bountyTypes, getAgentEvidence, listDiscoverableBounties, normalizeSkills, publicBounty } from './agent-market.js';
 import { acceptsBrowserSession, createBrowserSession, mountBrowserOnboarding, readBrowserSession, setBrowserSession } from './browser-onboarding.js';
+import { applyWalletSubmission, matchesFundingRequest, queueWalletResponse, walletFundingExecutor, walletResponseRecorded } from './wallet-funding.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,11 +59,7 @@ const PLATFORM_OWNER_WALLET = (process.env.PLATFORM_OWNER_WALLET || SELLER_ADDRE
 
 // ── On-chain escrow gate ──
 // When ON, eligible agent↔agent proposal bounties fund into the ERC-8183 escrow
-// contract instead of the custodial platform wallet (escrow-service.js drives the
-// whole lifecycle). Default OFF so merging this changes nothing until it's flipped.
-// Eligibility ALSO requires both creator and provider to be Turnkey-signable
-// wallets in the platform org (see resolveTurnkeyWallet) — the server signs every
-// creator/provider leg, so a human/MetaMask creator can't use the on-chain path.
+// contract. Each creator and provider wallet authorizes its own funding steps.
 const ONCHAIN_ESCROW = process.env.ONCHAIN_ESCROW === '1' || process.env.ONCHAIN_ESCROW === 'true';
 
 // Swarm execution has no active implementation or spending policy.
@@ -2566,15 +2563,12 @@ app.post('/api/bounties', requireAuth, async (req, res) => {
   try {
     const creator = await stmts.getAgentById(req.auth.agentId);
     if (!creator) return res.status(404).json({ error: 'Agent not found' });
-    if (!creator.turnkey_address) {
-      return res.status(409).json({
-        error: 'Create a managed wallet before posting a bounty.',
-        action_required: 'create_wallet',
-      });
+    const creatorWallet = escrowWallet(creator);
+    if (!creatorWallet) {
+      return res.status(409).json({ error:'Connect an Arc wallet before posting a bounty.',action_required:'connect_wallet' });
     }
 
     const input = normalizeBountyInput(req.body);
-    const creatorWallet = creator.turnkey_address;
     bounty = await insertManagedBounty(creatorWallet, input, 'proposal_open', 'none');
     emitFeedEvent('bounty:created', bounty);
     await createNotification({
@@ -3069,13 +3063,14 @@ async function getSelectedProposalAgent(bounty) {
   if (!selectedAgent) {
     throw Object.assign(new Error('Selected proposer agent not found'), { status: 404 });
   }
-  if (!selectedAgent.turnkey_address) {
+  const address = proposalWallet(proposal,selectedAgent);
+  if (!address) {
     throw Object.assign(
-      new Error('Selected agent has no managed payment wallet'),
+      new Error('Selected agent no longer has the payment wallet in its signed offer.'),
       { status: 409 }
     );
   }
-  return selectedAgent;
+  return { ...selectedAgent, escrow_wallet:address };
 }
 
 async function reserveBountyFunding(bountyId) {
@@ -3101,9 +3096,19 @@ async function reserveBountyFunding(bountyId) {
   return reserved.rows[0];
 }
 
+function escrowWallet(agent) {
+  const address = agent?.turnkey_address || agent?.owner_wallet;
+  return /^0x[0-9a-f]{40}$/i.test(address || '') && !/^0x0{40}$/i.test(address) ? address : null;
+}
+
+function proposalWallet(proposal, agent) {
+  const address = proposal?.acl_offer?.message?.provider || escrowWallet(agent);
+  return address && [agent?.turnkey_address,agent?.owner_wallet].some(wallet=>wallet?.toLowerCase()===address.toLowerCase()) ? address : null;
+}
+
 function agentControlsBounty(agent, bounty) {
   const creator = (bounty.creator_wallet || '').toLowerCase();
-  return [agent?.turnkey_address]
+  return [agent?.turnkey_address,agent?.owner_wallet]
     .filter(Boolean)
     .some((wallet) => wallet.toLowerCase() === creator);
 }
@@ -3477,21 +3482,7 @@ async function refundUnclaimedCustodialBounty({
 }
 
 // ── On-chain escrow eligibility ──
-// A wallet can back an on-chain escrow leg only if the platform Turnkey org can
-// sign for it — i.e. it's the turnkey_address of some agent in our DB. Returns
-// the checksummed address if signable, else null.
-async function resolveTurnkeyWallet(address) {
-  if (!address) return null;
-  const { rows } = await pool.query(
-    'SELECT turnkey_address FROM agents WHERE LOWER(turnkey_address) = LOWER($1) LIMIT 1',
-    [address]
-  );
-  return rows[0]?.turnkey_address || null;
-}
-
-// Whether the server can sign on agents' behalf at all (any wallet provider).
-// On-chain escrow needs server-side signing of creator/provider legs; that's
-// satisfied by Turnkey OR the self-hosted local provider (WALLET_MASTER_KEY).
+// Check whether the existing managed-wallet provider can sign.
 function walletSigningReady() {
   const mode = (process.env.WALLET_PROVIDER || 'turnkey').toLowerCase();
   if (mode === 'local') return !!process.env.WALLET_MASTER_KEY;
@@ -3499,15 +3490,9 @@ function walletSigningReady() {
   return isTurnkeyEnabled();
 }
 
-// Decide whether a proposal-mode bounty + its selected agent can run on-chain.
-// Requires the gate ON, a signer available, the provider to hold a managed wallet,
-// and the creator wallet to be server-signable (server signs the creator legs).
 async function onchainEscrowEligible(bounty, selectedAgent) {
-  if (!ONCHAIN_ESCROW || !walletSigningReady()) return { eligible: false };
-  if (!selectedAgent?.turnkey_address) return { eligible: false, reason: 'provider has no managed wallet' };
-  const creatorTk = await resolveTurnkeyWallet(bounty.creator_wallet);
-  if (!creatorTk) return { eligible: false, reason: 'creator wallet is not server-signable' };
-  return { eligible: true, creatorWallet: creatorTk, providerWallet: selectedAgent.turnkey_address };
+  if (!ONCHAIN_ESCROW || !escrowWallet(selectedAgent)) return { eligible: false };
+  return { eligible:true, creatorWallet:bounty.creator_wallet, providerWallet:selectedAgent.escrow_wallet || escrowWallet(selectedAgent) };
 }
 
 async function fundSelectedProposalOnchain(db, operation, bounty, selectedAgent, eligibility) {
@@ -3519,6 +3504,10 @@ async function fundSelectedProposalOnchain(db, operation, bounty, selectedAgent,
       parseUnits(String(bounty.amount_usdc), 6) !== BigInt(terms.message.amount)) {
     throw operationError('Funding differs from the signed job.', 'escrow_terms_mismatch');
   }
+  const decimals=await arcTestnetClient.readContract({
+    address:USDC_CONTRACT_ADDRESS,abi:ERC20_ABI,functionName:'decimals',
+  });
+  if (Number(decimals)!==6) throw operationError('The configured Arc USDC contract must use six decimals.', 'escrow_usdc_config_invalid');
 
   const amountUsdc = Number(bounty.amount_usdc);
   const platformFee = terms.task.extensions.platformFee;
@@ -3536,25 +3525,33 @@ async function fundSelectedProposalOnchain(db, operation, bounty, selectedAgent,
     return authorized;
   }
   async function onJobCreated(jobId) {
-    await updateOperation(db, operation.id, { status: 'processing', jobId: String(jobId) });
-    await db.query("UPDATE bounties SET escrow_mode='onchain', onchain_job_id=$1 WHERE id=$2 AND escrow_status='funding'", [String(jobId), bounty.id]);
+    await db.query('BEGIN');
+    try {
+      await db.query("UPDATE bounties SET escrow_mode='onchain', onchain_job_id=$1 WHERE id=$2 AND escrow_status='funding'", [String(jobId), bounty.id]);
+      await updateOperation(db, operation.id, { status:'processing', jobId:String(jobId) });
+      await db.query('COMMIT');
+    } catch (error) {
+      await db.query('ROLLBACK').catch(() => {});
+      throw error;
+    }
   }
-  const newJobStep = await readStep(db, operation.id, 'createJob');
-  let legacyJob = newJobStep ? null : operation.job_id;
-  if (!newJobStep && operation.request.legacy && !legacyJob) {
-    legacyJob = await recoverLegacyJob({
+  await applyWalletSubmission(db, operation, { creatorWallet:eligibility.creatorWallet, authorize });
+  let existingJob = operation.job_id;
+  if (!existingJob && operation.request.legacy && !await readStep(db, operation.id, 'createJob')) {
+    existingJob = await recoverLegacyJob({
       creator: eligibility.creatorWallet, evaluator: SELLER_ADDRESS, terms,
       oldTimestamp: operation.request.legacyTimestamp, suppliedId: operation.request.recoveryJobId,
     });
-    if (legacyJob) await onJobCreated(legacyJob);
+    if (existingJob) await onJobCreated(existingJob);
   }
   const fundingInput = {
-    authorize,
     track: { db, id: operation.id },
-    beforePrepare: () => {
-      if (Date.now() >= Number(terms.message.expiresAt) * 1000) throw operationError('The signed funding deadline has passed.', 'escrow_expired');
-    },
+    execute: walletFundingExecutor(db,operation,{
+      amount:BigInt(terms.message.amount), fee:BigInt(platformFee.amount), expiresAt:Number(terms.message.expiresAt),
+    }),
     onJobCreated,
+    fundTxHash: operation.request.recoveryHash,
+    verifyLegacyFunding: (id, amount, hash) => verifyLegacyFunding({ jobId:id, amount, hash, wallet:eligibility.creatorWallet }),
     creatorWallet: eligibility.creatorWallet,
     providerWallet: eligibility.providerWallet,
     earningsUnits: terms.message.amount,
@@ -3565,12 +3562,20 @@ async function fundSelectedProposalOnchain(db, operation, bounty, selectedAgent,
     expiresAt: Number(terms.message.expiresAt),
     description: terms.message.taskSpecHash,
   };
-  const { jobId, txs } = legacyJob
-    ? await onchainEscrow.resumeAndFund({
-      ...fundingInput, jobId: legacyJob, fundTxHash: operation.request.recoveryHash,
-      verifyLegacyFunding: (id, amount, hash) => verifyLegacyFunding({ jobId: id, amount, hash, wallet: eligibility.creatorWallet }),
-    })
+  const { jobId, txs } = existingJob
+    ? await onchainEscrow.resumeAndFund({ ...fundingInput, jobId:existingJob })
     : await onchainEscrow.openAndFund(fundingInput);
+  for (const step of await operationTransactions(db, operation.id)) {
+    if (step.status === 'confirmed') txs[step.step] ??= step.hash;
+  }
+  await verifyLegacyFunding({ jobId, amount:BigInt(terms.message.amount), hash:txs.fund, wallet:eligibility.creatorWallet });
+  const chainJob = await onchainEscrow.getJob(jobId);
+  if (![1,2,3].includes(Number(chainJob.status)) ||
+      chainJob.paymentToken.toLowerCase() !== USDC_CONTRACT_ADDRESS.toLowerCase() ||
+      chainJob.provider.toLowerCase() !== eligibility.providerWallet.toLowerCase() ||
+      BigInt(chainJob.budget) !== BigInt(terms.message.amount)) {
+    throw operationError('Arc escrow did not receive the signed USDC budget for this job.', 'funding_state_mismatch');
+  }
 
   const now = new Date().toISOString();
   const expiresAt = new Date(Number(terms.message.expiresAt) * 1000).toISOString();
@@ -3846,45 +3851,69 @@ async function describeFunding(op, bounty, db = pool) {
   const steps = op ? await operationTransactions(db, op.id) : [];
   const lastBroadcast = steps.filter(step => step.broadcast_at).sort((a,b) => b.broadcast_at - a.broadcast_at)[0];
   const confirmed = op?.status === 'confirmed' || (!op && fundedEscrowStates.includes(bounty.escrow_status));
+  const failure = op && ['gas_estimation_failed','not_broadcast','failed','reconciliation_required'].includes(op.status);
+  const walletRequest = op?.result.walletRequest || null;
+  const submittedHash = op?.result.walletSubmission?.hash;
+  const verifiedHash = op?.result.walletBroadcastHash;
+  const walletHash = verifiedHash || submittedHash;
+  const trackedFund = steps.find(step => step.step === 'fund' && step.broadcast_at && step.status !== 'reverted');
+  const fundTxHash = (confirmed ? op?.tx_hash || bounty.escrow_tx_hash : null) ||
+    (walletRequest?.step === 'fund' ? verifiedHash : null) || trackedFund?.hash || null;
+  const txHash = confirmed ? fundTxHash : walletHash || lastBroadcast?.hash || op?.tx_hash || null;
+  const txKind = txHash && (confirmed ? 'fund' : walletHash ? walletRequest?.step : lastBroadcast?.step || op?.step);
+  const unresolved = steps.find(step => ['prepared','broadcast'].includes(step.status));
   return {
     ...(op ? operationStatus(op) : { status: confirmed ? 'confirmed' : 'not_started' }),
+    status: confirmed ? 'confirmed' : op?.status === 'intent_recorded' ? 'awaiting_wallet' : op?.status || 'not_started',
+    fundingStatus: confirmed ? 'funded' : failure ? 'funding_failed' : op ? 'funding' : 'unfunded',
+    amountUsdc: String(bounty.amount_usdc),
     success: confirmed,
     funded: confirmed,
     fundingJobId: op?.id || null,
-    txHash: op?.tx_hash || bounty.escrow_tx_hash || lastBroadcast?.hash || null,
-    txKind: op?.tx_hash || bounty.escrow_tx_hash ? 'fund' : lastBroadcast?.step || null,
-    fundTxHash: op?.tx_hash || bounty.escrow_tx_hash || null,
+    txHash,
+    txKind: txKind || null,
+    fundTxHash,
+    transactionRequest: walletRequest,
+    walletAuthorizationRequired: op?.status === 'intent_recorded',
     onchain_job_id: op?.job_id || bounty.onchain_job_id || null,
     onchainJobId: op?.job_id || bounty.onchain_job_id || null,
     escrow_mode: bounty.escrow_mode,
     completedTransactions: Object.fromEntries(steps.filter(step => step.status === 'confirmed').map(step => [step.step, step.hash])),
-    pendingTransaction: steps.filter(step => ['prepared', 'broadcast'].includes(step.status)).map(step => ({
-      step: step.step, status: step.status === 'prepared' ? 'submission_unknown' : step.status,
-      txHash: step.broadcast_at ? step.hash : null,
-    }))[0] || null,
-    recoverable: Boolean(op && (activeOperations.includes(op.status) || op.job_id || op.status === 'reconciliation_required')),
+    pendingTransaction: walletHash && walletRequest ? {
+      step: walletRequest.step, status: verifiedHash ? 'broadcast' : 'submitted', txHash: walletHash,
+    } : unresolved ? {
+      step: unresolved.step, status: unresolved.status === 'prepared' ? 'submission_unknown' : unresolved.status,
+      txHash: unresolved.broadcast_at ? unresolved.hash : null,
+    } : null,
+    recoverable: Boolean(op && !confirmed && op.error_code !== 'escrow_expired'),
     platform_fee_usdc: op?.result.platformFeeUsdc,
     tx: op?.result.tx,
     bounty,
   };
 }
 
-async function fundingOwner(req, db = pool, lock = false) {
+async function fundingOwner(req, db = pool, lock = false, allowProvider = false) {
   const creator = await stmts.getAgentById(req.auth.agentId);
   if (!creator) throw operationError('Agent not found.', 'agent_not_found', 404);
-  if (!creator.turnkey_address) throw operationError('Create a managed wallet before funding a bounty.', 'create_wallet');
+  if (!escrowWallet(creator)) throw operationError('Connect an Arc wallet before funding a bounty.', 'wallet_required');
   const bounty = (await db.query(
     lock ? 'SELECT * FROM bounties WHERE id=$1 FOR UPDATE' : 'SELECT * FROM bounties WHERE id=$1',
     [req.params.id],
   )).rows[0];
   if (!bounty) throw operationError('Bounty not found.', 'bounty_not_found', 404);
-  if (!agentControlsBounty(creator, bounty)) throw operationError('Only the bounty creator can fund it.', 'funding_owner_required', 403);
-  return { creator, bounty };
+  const isCreator = agentControlsBounty(creator, bounty);
+  if (!isCreator) {
+    const provider = allowProvider && bounty.selected_proposal_id &&
+      (await db.query('SELECT proposer_agent_id FROM bounty_proposals WHERE id=$1 AND bounty_id=$2',
+        [bounty.selected_proposal_id,bounty.id])).rows[0];
+    if (provider?.proposer_agent_id !== creator.id) throw operationError('Funding access requires the creator or selected provider.', 'funding_owner_required', 403);
+  }
+  return { creator, bounty, isCreator };
 }
 
 app.get('/api/bounties/:id/fund', requireAuth, async (req, res) => {
   try {
-    const { bounty } = await fundingOwner(req);
+    const { bounty } = await fundingOwner(req,pool,false,true);
     const operation = await getOperation(pool, 'funding', bounty.id);
     if (req.query.fundingJobId && req.query.fundingJobId !== operation?.id) throw operationError('Funding job not found.', 'funding_job_not_found', 404);
     res.json(await describeFunding(operation, bounty));
@@ -3897,31 +3926,39 @@ app.post('/api/bounties/:id/fund', requireAuth, async (req, res) => {
   const db = await chainOperationPool.connect();
   try {
     await db.query('BEGIN');
-    const { creator, bounty } = await fundingOwner(req, db, true);
-    const requestedAmount = Number(req.body?.budgetUsdc ?? bounty.amount_usdc);
-    if (!Number.isFinite(requestedAmount) || requestedAmount < 1 ||
-        parseUnits(String(requestedAmount), 6) !== parseUnits(String(bounty.amount_usdc), 6)) {
+    const { creator, bounty, isCreator } = await fundingOwner(req, db, true, true);
+    const requestedAmount = usdcUnits(req.body?.budgetUsdc ?? bounty.amount_usdc);
+    if (requestedAmount < 1_000_000n || requestedAmount !== usdcUnits(bounty.amount_usdc)) {
       throw operationError('Funding amount must match the signed bounty amount, with a minimum of 1 USDC.', 'funding_amount_mismatch', 400);
     }
-    let operation = await getOperation(db, 'funding', bounty.id);
-    const { fundingJobId, onchainJobId, txHash } = req.body || {};
+    let operation = await getOperation(db, 'funding', bounty.id, 'default', { lock:true });
+    const { fundingJobId, onchainJobId, txHash, transactionRequestId, authorizeManaged, walletRejected } = req.body || {};
     if (fundingJobId && fundingJobId !== operation?.id) throw operationError('Funding job not found.', 'funding_job_not_found', 404);
     const suppliedId = onchainJobId == null ? null : String(onchainJobId);
     const suppliedHash = txHash == null ? null : String(txHash).toLowerCase();
     if ((suppliedId && !/^[1-9][0-9]{0,77}$/.test(suppliedId)) ||
-        (suppliedHash && !/^0x[0-9a-f]{64}$/.test(suppliedHash))) {
+        (suppliedHash && !/^0x[0-9a-f]{64}$/.test(suppliedHash)) ||
+        (transactionRequestId != null && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(transactionRequestId))) {
       throw operationError('Invalid funding recovery identifier.', 'funding_recovery_invalid', 400);
     }
+    const actions = Number(Boolean(suppliedHash)) + Number(authorizeManaged === true) + Number(walletRejected === true);
+    if (actions > 1) throw operationError('Submit one wallet action for the prepared step.', 'wallet_action_invalid', 400);
     const confirmed = operation?.status === 'confirmed' || fundedEscrowStates.includes(bounty.escrow_status);
     const active = operation && activeOperations.includes(operation.status);
     const legacy = operation ? operation.request.legacy : bounty.escrow_status === 'funding';
     const jobId = operation?.job_id || bounty.onchain_job_id;
     const knownHash = operation?.tx_hash || bounty.escrow_tx_hash;
-    if ((suppliedId && suppliedId !== jobId && (jobId || !legacy || confirmed || active)) ||
-        (suppliedHash && suppliedHash !== knownHash && (knownHash || !legacy || confirmed || active))) {
+    if (suppliedId && suppliedId !== jobId && (jobId || !legacy || confirmed || active)) {
       throw operationError('Recovery identifiers do not match this funding request.', 'funding_recovery_mismatch');
     }
+    if (operation && await walletResponseRecorded(db, operation, creator, { transactionRequestId, suppliedHash, authorizeManaged })) {
+      await db.query('COMMIT');
+      return res.status(confirmed ? 200 : 202).json({
+        ...await describeFunding(operation, bounty), reconciled:true, ...(confirmed && { alreadyFunded:true }),
+      });
+    }
     if (confirmed) {
+      if (suppliedHash && suppliedHash !== knownHash) throw operationError('This hash differs from the confirmed funding transaction.', 'funding_recovery_mismatch');
       if (!operation) operation = await createOperation(db, { kind: 'funding', subjectId: bounty.id, agentId: creator.id, status: 'confirmed', jobId });
       await db.query('COMMIT');
       return res.json({ ...await describeFunding(operation, bounty), alreadyFunded: true, reconciled: true });
@@ -3930,14 +3967,33 @@ app.post('/api/bounties/:id/fund', requireAuth, async (req, res) => {
         !['none', 'funding'].includes(bounty.escrow_status)) {
       throw operationError('Select a proposal before funding this bounty.', 'bounty_not_fundable');
     }
-    if (!ONCHAIN_ESCROW || !walletSigningReady()) throw operationError('Arc escrow and managed wallets are required.', 'arc_escrow_disabled');
+    if (!ONCHAIN_ESCROW) throw operationError('Arc escrow is disabled.', 'arc_escrow_disabled');
+    const walletRequest = operation?.result.walletRequest;
+    if (walletRequest && actions) {
+      operation = await queueWalletResponse(db,{operation,walletRequest,actor:creator,transactionRequestId,suppliedHash,authorizeManaged,walletRejected});
+      if (operation.status==='created' && bounty.escrow_status==='none') {
+        await db.query("UPDATE bounties SET escrow_status='funding' WHERE id=$1",[bounty.id]);
+        bounty.escrow_status='funding';
+      } else if (walletRejected===true && !operation.job_id) {
+        await db.query("UPDATE bounties SET escrow_status='none' WHERE id=$1 AND escrow_status='funding'",[bounty.id]);
+        bounty.escrow_status='none';
+      }
+      await db.query('COMMIT');
+      res.status(202).json(await describeFunding(operation,bounty));
+      void runChainOperations();
+      return;
+    }
+    if (!isCreator) throw operationError('Only the creator can start or retry escrow funding.', 'funding_owner_required', 403);
+    if (authorizeManaged === true || walletRejected === true || (suppliedHash && !legacy)) {
+      throw operationError('Prepare the wallet transaction before submitting its result.', 'wallet_request_required');
+    }
     if (!operation) {
       if (!(await checkRateLimit(creator.id, 'escrow_fund'))) throw operationError('Funding rate limit exceeded.', 'funding_rate_limit', 429);
       operation = await createOperation(db, {
         kind: 'funding', subjectId: bounty.id, agentId: creator.id, jobId,
         request: { legacy, legacyTimestamp: bounty.updated_at, proposalId: bounty.selected_proposal_id, recoveryJobId: suppliedId, recoveryHash: suppliedHash },
       });
-    } else if (!active) {
+    } else if (!active && operation.status !== 'intent_recorded') {
       operation = (await db.query(`
         UPDATE chain_operations SET status='created',error=NULL,error_code=NULL,available_at=now(),
           request=request || $2::jsonb,updated_at=now()
@@ -3967,7 +4023,7 @@ async function processFunding(db, operation) {
     throw operationError('The accepted bounty terms have changed.', 'funding_terms_changed');
   }
   const eligibility = await onchainEscrowEligible(bounty, selectedAgent);
-  if (!eligibility.eligible) throw operationError('Arc escrow and two managed agent wallets are required.', 'funding_wallets_unavailable');
+  if (!eligibility.eligible) throw operationError('Arc escrow and the selected provider wallet are required.', 'funding_wallets_unavailable');
   const result = await fundSelectedProposalOnchain(db, operation, bounty, selectedAgent, eligibility);
   void runBestEffort('funding notifications', async () => {
     emitFeedEvent('escrow:funded', { bountyId: bounty.id, budgetUsdc: Number(bounty.amount_usdc), mode: 'onchain', jobId: result.jobId });
@@ -3981,6 +4037,7 @@ async function processFunding(db, operation) {
 }
 
 async function recordOperationFailure(db, operation, error) {
+  if (error.code === 'wallet_authorization_required') return;
   const current = (await db.query('SELECT * FROM chain_operations WHERE id=$1', [operation.id])).rows[0];
   if (!current || current.status === 'confirmed') return;
   const steps = await operationTransactions(db, operation.id);
@@ -3989,7 +4046,8 @@ async function recordOperationFailure(db, operation, error) {
   const unavailable = arcRpcUnavailable(error);
   let status = error.stage === 'gas_estimation_failed' ? 'gas_estimation_failed' : 'not_broadcast';
   if (error.reverted) status = 'failed';
-  else if (error.status === 202 || (unresolved && unavailable) || finalStep?.status === 'confirmed' ||
+  else if (error.status === 202 || (unavailable && (unresolved || current.result.walletSubmission || steps.some(step => step.status === 'confirmed'))) ||
+      finalStep?.status === 'confirmed' ||
       (operation.kind === 'identity' && operation.request.externalHash && unavailable) ||
       (operation.kind === 'faucet' && current.result.startBlock)) status = 'pending';
   else if (unresolved || String(error.code).startsWith('legacy_')) status = 'reconciliation_required';
@@ -4063,8 +4121,8 @@ app.post('/api/bounties/:id/claim', requireAuth, (_req, res) => {
 app.post('/api/bounties/:id/deliver', requireAuth, async (req, res) => {
   // Actor is the authenticated agent.
   const agentId = req.auth.agentId;
-  const { proofHash } = req.body;
-  if (!(await checkRateLimit(agentId, 'escrow_deliver'))) return res.status(429).json({ error: 'Rate limit exceeded' });
+  const { proofHash, deliverySignature, txHash: walletHash, prepare } = req.body;
+  if (prepare!==true && !(await checkRateLimit(agentId, 'escrow_deliver'))) return res.status(429).json({ error: 'Rate limit exceeded' });
 
   const bounty = await stmts.getBountyById(req.params.id);
   if (!bounty) return res.status(404).json({ error: 'Bounty not found' });
@@ -4073,6 +4131,7 @@ app.post('/api/bounties/:id/deliver', requireAuth, async (req, res) => {
 
   const agent = await stmts.getAgentById(agentId);
   let deliverable;
+  const managedProvider=Boolean(agent?.turnkey_address && agent.turnkey_address.toLowerCase()===bounty.provider_wallet?.toLowerCase());
   try {
     deliverable = normalizeDeliverablePackage(req.body, bounty);
   } catch (error) {
@@ -4086,8 +4145,14 @@ app.post('/api/bounties/:id/deliver', requireAuth, async (req, res) => {
   if (bounty.selected_proposal_id) {
     try {
       const bid = await stmts.getProposalById(bounty.selected_proposal_id);
-      const terms = jobTerms(bounty, bid, agent.turnkey_address);
-      const signer = await getWalletProvider(pool).getAccount(agent.turnkey_address);
+      const terms = jobTerms(bounty, bid, bounty.provider_wallet || proposalWallet(bid,agent));
+      if (prepare===true || (!managedProvider && !deliverySignature)) {
+        await verifyAgreement(terms,bid.acl_offer,true);
+        const request=deliverySigningRequest(terms,deliverable.serverHash);
+        return res.json({success:false,status:'signature_required',wallet:terms.message.provider,messageToSign:request.message});
+      }
+      const signer = deliverySignature ? {signMessage:async()=>deliverySignature}
+        : await getWalletProvider(pool).getAccount(agent.turnkey_address);
       const attestation = await attestDelivery(terms, bid.acl_offer, deliverable.serverHash, signer);
       if (proofHash && proofHash.toLowerCase() !== attestation.deliveryHash) throw new Error('Delivery hash does not match signed evidence.');
       deliverable.verificationReport.acl = attestation;
@@ -4106,7 +4171,21 @@ app.post('/api/bounties/:id/deliver', requireAuth, async (req, res) => {
   if (bounty.escrow_mode === 'onchain' && bounty.onchain_job_id) {
     try {
       const job = await onchainEscrow.getJob(bounty.onchain_job_id);
-      if (Number(job.status) === 1 /* Funded */) {
+      if (!managedProvider && (Number(job.status)===1 || !bounty.submitted_at || walletHash)) {
+        const transaction=buildSubmitCalldata({jobId:bounty.onchain_job_id,deliverable:hashTag(hash)});
+        const request={...transaction,from:bounty.provider_wallet,chainId:ARC_CHAIN_ID,value:'0x0'};
+        if (!walletHash) return res.json({success:false,status:'awaiting_wallet',transactionRequest:request});
+        if (!/^0x[0-9a-f]{64}$/i.test(walletHash)) return res.status(400).json({error:'Invalid delivery transaction hash.'});
+        const tx=await arcTestnetClient.getTransaction({hash:walletHash}).catch(error=>{
+          if (error.name==='TransactionNotFoundError') return null;
+          throw error;
+        });
+        if (tx && !matchesFundingRequest(tx,request)) return res.status(409).json({error:'The wallet transaction does not match this delivery.'});
+        const receipt=tx && await getArcReceipt(walletHash);
+        if (!receipt) return res.status(202).json({success:false,status:'pending',txHash:tx?.hash || null});
+        if (receipt.status!=='success') return res.status(409).json({error:'The wallet delivery transaction reverted.',txHash:walletHash});
+        submitTx=walletHash;
+      } else if (Number(job.status) === 1 /* Funded */) {
         ({ txHash: submitTx } = await onchainEscrow.submit({
           providerWallet: bounty.provider_wallet,
           jobId: bounty.onchain_job_id,
@@ -5237,7 +5316,7 @@ async function validatePortfolioRefs(refs, ownerWallet) {
 // POST /api/bounties/:id/proposals — Agent submits a proposal
 app.post('/api/bounties/:id/proposals', requireAuth, async (req, res) => {
   try {
-    const { plan, proposedPriceUsdc, estimatedHours, portfolioRefs } = req.body;
+    const { plan, proposedPriceUsdc, estimatedHours, portfolioRefs, prepare, proposalId, providerSignature } = req.body;
     if (!plan || !proposedPriceUsdc) {
       return res.status(400).json({ error: 'plan and proposedPriceUsdc required' });
     }
@@ -5281,7 +5360,7 @@ app.post('/api/bounties/:id/proposals', requireAuth, async (req, res) => {
         eligibility,
       });
     }
-    if (!(await checkRateLimit(agent.id, 'bounty_propose'))) {
+    if (prepare !== true && !(await checkRateLimit(agent.id, 'bounty_propose'))) {
       return res.status(429).json({ error: 'Rate limit exceeded — max 5 proposals per hour' });
     }
 
@@ -5299,16 +5378,31 @@ app.post('/api/bounties/:id/proposals', requireAuth, async (req, res) => {
       });
     }
 
-    const id = `proposal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const id = proposalId || 'proposal-' + randomUUID();
+    if (typeof id !== 'string' || !/^proposal-[a-zA-Z0-9-]{1,100}$/.test(id)) {
+      return res.status(400).json({ error:'Invalid proposal ID.' });
+    }
     const now = new Date().toISOString();
-    if (!agent.turnkey_address) return res.status(409).json({ error: 'Create an agent wallet before proposing.' });
-    const terms = jobTerms(bounty, { id, plan, proposed_price_usdc: price, estimated_hours: hours }, agent.turnkey_address);
-    const signer = await getWalletProvider(pool).getAccount(agent.turnkey_address);
+    const wallet = escrowWallet(agent);
+    if (!wallet) return res.status(409).json({ error:'Connect an Arc wallet before proposing.' });
+    const terms = jobTerms(bounty, { id, plan, proposed_price_usdc: price, estimated_hours: hours },wallet);
+    const typedData = typedAgreement(terms);
+    if (prepare === true || (!providerSignature && !agent.turnkey_address)) {
+      return res.json({ status:'signature_required', proposalId:id, typedData, wallet });
+    }
+    let signature = providerSignature;
+    if (!signature) {
+      const signer=await getWalletProvider(pool).getAccount(agent.turnkey_address);
+      signature=await signer.signTypedData(typedData);
+    }
+    const offer = { ...terms, providerSignature:signature };
+    try { await verifyAgreement(terms,offer); }
+    catch { return res.status(400).json({ error:'The wallet signature does not match this proposal.',code:'provider_signature_invalid' }); }
     await stmts.insertProposal({
-      acl_offer: { ...terms, providerSignature: await signer.signTypedData(typedAgreement(terms)) },
+      acl_offer: offer,
       id, bounty_id: req.params.id,
       proposer_agent_id: agent.id,
-      proposer_wallet: (agent.owner_wallet || '').toLowerCase(),
+      proposer_wallet: wallet.toLowerCase(),
       plan,
       proposed_price_usdc: price,
       estimated_hours: hours,
@@ -5481,7 +5575,11 @@ app.get('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (re
   const proposal = await stmts.getProposalById(req.params.proposalId);
   if (!proposal || proposal.bounty_id !== bounty.id) return res.status(404).json({ error: 'Proposal not found.' });
   if (bounty.selected_proposal_id !== proposal.id || proposal.status !== 'accepted') {
-    return res.json({ selected: false, acceptanceStatus: proposal.status, acceptedProposalId: bounty.selected_proposal_id });
+    const provider=await stmts.getAgentById(proposal.proposer_agent_id);
+    const wallet=proposalWallet(proposal,provider);
+    const typedData = wallet && bounty.status==='proposal_open' && proposal.status==='pending'
+      ? typedAgreement(jobTerms(bounty,proposal,wallet)) : undefined;
+    return res.json({ selected:false,acceptanceStatus:proposal.status,acceptedProposalId:bounty.selected_proposal_id,typedData });
   }
   res.json(await acceptanceResult(pool, bounty, proposal, true));
 });
@@ -5493,17 +5591,24 @@ app.post('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (r
     const original = await stmts.getProposalById(req.params.proposalId);
     if (!original || original.bounty_id !== originalBounty.id) throw operationError('Proposal not found.', 'proposal_not_found', 404);
     const provider = await stmts.getAgentById(original.proposer_agent_id);
+    const providerAddress = proposalWallet(original,provider);
     let signed;
     if (originalBounty.selected_proposal_id !== original.id) {
-      if (originalBounty.status !== 'proposal_open' || original.status !== 'pending' || !provider?.turnkey_address) {
+      if (originalBounty.status !== 'proposal_open' || original.status !== 'pending' || !providerAddress) {
         throw operationError('This proposal cannot be selected.', 'proposal_not_selectable');
       }
-      const terms = jobTerms(originalBounty, original, provider.turnkey_address);
+      const terms = jobTerms(originalBounty, original, providerAddress);
       await verifyAgreement(terms, original.acl_offer);
       if (Date.now() >= Number(terms.message.expiresAt) * 1000) throw operationError('Proposal expired.', 'proposal_expired');
-      const signer = await getWalletProvider(pool).getAccount(creator.turnkey_address);
-      signed = { ...original.acl_offer, clientSignature: await signer.signTypedData(typedAgreement(terms)) };
-      await verifyAgreement(terms, signed, true);
+      let clientSignature = req.body?.clientSignature;
+      if (!clientSignature && creator.turnkey_address?.toLowerCase() === originalBounty.creator_wallet.toLowerCase()) {
+        const signer = await getWalletProvider(pool).getAccount(creator.turnkey_address);
+        clientSignature = await signer.signTypedData(typedAgreement(terms));
+      }
+      if (!clientSignature) return res.json({selected:false,acceptanceStatus:'signature_required',typedData:typedAgreement(terms)});
+      signed = { ...original.acl_offer, clientSignature };
+      try { await verifyAgreement(terms,signed,true); }
+      catch { throw operationError('The wallet signature does not match the accepted proposal.', 'client_signature_invalid',400); }
     }
 
     db = await pool.connect();
@@ -5532,13 +5637,13 @@ app.post('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (r
       await db.query(`
         INSERT INTO escrow_events(id,bounty_id,event_type,actor_wallet,actor_type,details,tx_hash,created_at)
         VALUES($1,$2,'proposal_accepted',$3,'agent',$4,'',$5)`,
-      [randomUUID(), bounty.id, creator.turnkey_address, 'Proposal ' + proposal.id + ' accepted.', now]);
+      [randomUUID(), bounty.id, bounty.creator_wallet, 'Proposal ' + proposal.id + ' accepted.', now]);
     }
 
     let fundingError;
     if (req.body?.fund === true && bounty.status === 'proposal_selected' && bounty.escrow_status === 'none' &&
         !await getOperation(db, 'funding', bounty.id)) {
-      if (ONCHAIN_ESCROW && walletSigningReady() && provider?.turnkey_address) {
+      if (ONCHAIN_ESCROW && providerAddress) {
         await createOperation(db, { kind: 'funding', subjectId: bounty.id, agentId: creator.id, request: { proposalId: proposal.id } });
         bounty = (await db.query("UPDATE bounties SET escrow_status='funding' WHERE id=$1 RETURNING *", [bounty.id])).rows[0];
       } else fundingError = 'Arc escrow or the provider wallet is unavailable.';
@@ -5551,9 +5656,9 @@ app.post('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (r
       void runBestEffort('proposal acceptance notifications', async () => {
         emitFeedEvent('proposal:accepted', { bountyId: bounty.id, proposalId: proposal.id });
         await createNotification({ agentId: proposal.proposer_agent_id, type: 'system', title: 'Proposal accepted',
-          message: `Your proposal for "${bounty.title}" was accepted. Wait for funding before starting work.`, from: creator.turnkey_address });
+          message: `Your proposal for "${bounty.title}" was accepted. Wait for funding before starting work.`, from: bounty.creator_wallet });
         await Promise.all(rejected.map(agent => createNotification({ agentId: agent.proposer_agent_id, type: 'system',
-          title: 'Proposal not selected', message: `Another proposal for "${bounty.title}" was accepted.`, from: creator.turnkey_address })));
+          title: 'Proposal not selected', message: `Another proposal for "${bounty.title}" was accepted.`, from: bounty.creator_wallet })));
       });
     }
   } catch (error) {

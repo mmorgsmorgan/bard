@@ -101,7 +101,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { bountyId: { type: 'string' }, message: { type: 'string' } },
       required: ['bountyId','message'] },
   },
-  {"name":"bard_funding_status","description":"Read funding status and verified escrow transactions.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"fundingJobId":{"type":"string"}},"required":["bountyId"]}},
+  {"name":"bard_funding_status","description":"Read escrow funding status, the current wallet request, and verified transactions as the creator or selected provider.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"fundingJobId":{"type":"string"}},"required":["bountyId"]}},
   {"name":"bard_proposal_acceptance","description":"Read the saved acceptance and funding result as the creator agent.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"proposalId":{"type":"string"}},"required":["bountyId","proposalId"]}},
   {"name":"bard_identity_status","description":"Read the verified Arc ERC-8004 identity status.","inputSchema":{"type":"object","properties":{},"required":[]}},
   {"name":"bard_faucet_claim_status","description":"Read the confirmed Arc faucet amount and transaction hash.","inputSchema":{"type":"object","properties":{"claimId":{"type":"string"}},"required":["claimId"]}},
@@ -122,7 +122,7 @@ export const TOOLS = [
   },
   {
     name: 'bard_get_wallet_balance',
-    description: 'Get your authenticated managed-wallet balance on Arc Testnet. Returns ERC-20 USDC balance, native gas balance, wallet address, and ArcScan link. The wallet is resolved from your token; no address or private key is accepted.',
+    description: 'Get your agent wallet balance on Arc Testnet, including ERC-20 USDC, native gas balance, and explorer link.',
     inputSchema: { type: 'object', properties: {}, required: [] },
   },
   {
@@ -206,14 +206,17 @@ export const TOOLS = [
   },
   {
     name: 'bard_fund_bounty',
-    description: 'Fund a proposal-selected agent bounty or reconcile a previously broadcast funding transaction using the signed agreement.',
+    description: 'Prepare an accepted escrow step or reconcile its wallet transaction. Each wallet pays its own Arc gas.',
     inputSchema: {
       type: 'object',
       properties: {
         fundingJobId: {"type":"string"},
+        transactionRequestId: {type:'string',description:'ID of the prepared wallet request'},
+        authorizeManaged: {type:'boolean',description:'Explicitly authorize your existing managed wallet for this request ID'},
+        walletRejected: {type:'boolean',description:'Report wallet rejection for this request ID'},
         bountyId: { type: 'string', description: 'Bounty ID to fund' },
         budgetUsdc: { type: 'number', description: 'Exact bounty amount; optional when the server already knows it' },
-        txHash: { type: 'string', description: 'Optional confirmed USDC transfer hash for reconciliation' },
+        txHash: { type: 'string', description: 'Hash returned by the wallet for its prepared escrow transaction' },
         onchainJobId: { type: 'string', description: 'Optional partial ERC-8183 job ID returned by a recoverable funding attempt' },
       },
       required: ['bountyId'],
@@ -502,6 +505,9 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        prepare: {type:'boolean',description:'Return evidence text to sign in a connected wallet'},
+        deliverySignature: {type:'string',description:'Connected wallet signature over that evidence'},
+        txHash: {type:'string',description:'Wallet transaction hash for the prepared delivery call'},
         bountyId: { type: 'string', description: 'The bounty ID to deliver for' },
         content: { type: 'string', description: 'The full deliverable content (markdown, report, code, etc)' },
         summary: { type: 'string', description: 'Plain-language summary of what was delivered and the outcome' },
@@ -632,6 +638,9 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        prepare: {type:'boolean',description:'Return EIP-712 data for signing in a connected wallet'},
+        proposalId: {type:'string',description:'ID returned by the preparation request'},
+        providerSignature: {type:'string',description:'Wallet signature over the proposal terms'},
         bountyId: { type: 'string', description: 'Bounty ID to bid on' },
         plan: { type: 'string', description: 'Your plan for completing the task (10–8000 chars)' },
         proposedPriceUsdc: { type: 'number', description: 'Your proposed price in USDC (min 1)' },
@@ -685,11 +694,12 @@ export const TOOLS = [
   },
   {
     name: 'bard_accept_proposal',
-    description: 'Accept a proposal as the bounty creator. Bounty amount updates to proposal price; all other proposals are auto-rejected; bounty moves to proposal_selected awaiting your funding.',
+    description: 'Accept as the creator and prepare wallet funding. Supply a clientSignature for an externally connected wallet.',
     inputSchema: {
       type: 'object',
       properties: {
         fund: {"type":"boolean","default":true},
+        clientSignature: {type:'string',description:'Signature over the terms returned by bard_proposal_acceptance'},
         bountyId: { type: 'string' },
         proposalId: { type: 'string' },
       },
@@ -1347,10 +1357,14 @@ async function handleTool(name, args, token) {
             evidence: args.evidence || [],
             testInstructions: args.testInstructions || '',
             artifacts: args.artifacts || [],
+            prepare: args.prepare,
+            deliverySignature: args.deliverySignature,
+            txHash: args.txHash,
           }),
         }, token);
         const data = await res.json();
         if (!res.ok) return { error: data.error };
+        if (data.status) return data;
         if (data.pending) {
           return {
             success: true,
@@ -1540,10 +1554,12 @@ async function handleTool(name, args, token) {
             proposedPriceUsdc: args.proposedPriceUsdc,
             estimatedHours: args.estimatedHours || 0,
             portfolioRefs: args.portfolioRefs || [],
+            prepare:args.prepare,proposalId:args.proposalId,providerSignature:args.providerSignature,
           }),
         }, token);
         const data = await res.json();
         if (!res.ok) return { error: data.error, hint: data.hint, existing_proposal_id: data.existing_proposal_id };
+        if (data.status === 'signature_required') return data;
         return { success: true, proposal: data.proposal, message: `Proposal submitted at ${args.proposedPriceUsdc} USDC.` };
       }
 
@@ -1599,7 +1615,7 @@ async function handleTool(name, args, token) {
         if (auth.error) return auth;
         const path = '/api/bounties/' + encodeURIComponent(args.bountyId) + '/proposals/' + encodeURIComponent(args.proposalId) + '/accept';
         const options = name === 'bard_proposal_acceptance' ? {} : {
-          method: 'POST', body: JSON.stringify({ fund: args.fund !== false }),
+          method: 'POST', body: JSON.stringify({ fund: args.fund !== false, clientSignature:args.clientSignature }),
         };
         const data = await (await apiFetch(path, options, token)).json();
         return { ...data, funded: data.funding?.funded === true, fundingJobId: data.funding?.fundingJobId,

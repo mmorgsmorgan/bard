@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS chain_operation_transactions (
   CHECK (status NOT IN ('prepared','broadcast') OR signed_transaction IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS chain_operation_step ON chain_operation_transactions (operation_id, step, id DESC);
+ALTER TABLE chain_operation_transactions ADD COLUMN IF NOT EXISTS wallet_request_id UUID;
+CREATE UNIQUE INDEX IF NOT EXISTS chain_wallet_request ON chain_operation_transactions (wallet_request_id)
+  WHERE wallet_request_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS chain_one_unresolved_tx_per_signer
   ON chain_operation_transactions (signer) WHERE status IN ('prepared','broadcast');
 CREATE UNIQUE INDEX IF NOT EXISTS chain_faucet_confirmed_hash ON chain_operations (tx_hash)
@@ -37,9 +40,9 @@ export function operationError(message, code, status = 409) {
   return Object.assign(new Error(message), { code, status });
 }
 
-export async function getOperation(db, kind, subjectId, requestKey = 'default') {
+export async function getOperation(db, kind, subjectId, requestKey = 'default', { lock = false } = {}) {
   return (await db.query(
-    'SELECT * FROM chain_operations WHERE kind=$1 AND subject_id=$2 AND request_key=$3',
+    `SELECT * FROM chain_operations WHERE kind=$1 AND subject_id=$2 AND request_key=$3${lock ? ' FOR UPDATE' : ''}`,
     [kind, subjectId, requestKey],
   )).rows[0];
 }
@@ -101,9 +104,9 @@ export async function prepareTrackedStep(db, track, account, tx, plan) {
     gas: plan.gasLimit, gasPrice: plan.bufferedGasPrice,
   });
   return (await db.query(`
-    INSERT INTO chain_operation_transactions(operation_id,step,signer,hash,nonce,signed_transaction,status)
-    VALUES($1,$2,$3,$4,$5,$6,'prepared') RETURNING *`,
-  [track.id, track.step, account.address.toLowerCase(), keccak256(raw), nonce, raw])).rows[0];
+    INSERT INTO chain_operation_transactions(operation_id,step,signer,hash,nonce,signed_transaction,status,wallet_request_id)
+    VALUES($1,$2,$3,$4,$5,$6,'prepared',$7) RETURNING *`,
+  [track.id, track.step, account.address.toLowerCase(), keccak256(raw), nonce, raw, track.walletRequestId])).rows[0];
 }
 
 export function pendingTransaction(step) {

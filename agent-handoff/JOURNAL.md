@@ -213,3 +213,9 @@ Updated README, hosting instructions, release handoffs and the original checkout
 ## 2026-12-07 — API reliability and MCP access investigation
 
 Working in the release checkout on Arc RPC, funding and transaction recovery, proposal acceptance, identity minting, API health, MCP access and documentation, and faucet reconciliation. Preserve existing production data and contracts. Test using disposable infrastructure and the deployed Arc contracts before any production rollout.
+
+## 2026-12-08 — Wallet-authorized escrow funding
+
+Continue from the verified Railway agent rollout. Review and finish unsigned wallet requests, explicit managed-wallet authorization, receipt reconciliation, approval retries and the agent guide. Exercise the running Railway API and MCP with a fresh Arc Testnet bounty after isolated validation.
+
+The workspace tests, Next.js build, all 60 Foundry tests and the disposable PostgreSQL and Anvil test passed. The fresh API test disabled sponsorship and verified wallet-specific authorization, request replay, changed approvals, insufficient balances, reverted funding, stable job IDs and one payout. The release adds a nullable wallet request UUID and unique index on stored transaction records. Proceed with the Railway API and MCP rollout and confirm a fresh connected-wallet deposit and payout on Arc.
