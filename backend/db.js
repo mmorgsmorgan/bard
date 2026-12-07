@@ -20,6 +20,9 @@ import { registrySchema } from './vcr-registry.js';
 import { managedSendSchema } from './managed-send.js';
 import { platformBudgetSchema } from './platform-budget.js';
 import { humanLinkSchema } from './human-link.js';
+import { chainOperationSchema } from './chain-operations.js';
+import { agentMarketSchema, notifySkillMatches, reviewThreshold } from './agent-market.js';
+import { browserOnboardingSchema } from './browser-onboarding.js';
 
 const { Pool } = pg;
 
@@ -46,7 +49,8 @@ export const walletOperationPool = new Pool({ ...poolOptions,max:4 });
 // Policy locks can wait through a broadcast or a competing revocation. Keep
 // those waiters off the query pool used to load signers and record job state.
 export const policyOperationPool = new Pool({ ...poolOptions,max:4 });
-for (const operationPool of [walletOperationPool, policyOperationPool]) {
+export const chainOperationPool = new Pool({ ...poolOptions,max:4 });
+for (const operationPool of [walletOperationPool, policyOperationPool, chainOperationPool]) {
   operationPool.on('error', () => console.error('A wallet operation database connection closed.'));
 }
 
@@ -333,6 +337,20 @@ export async function initSchema() {
     )`,
 
     `ALTER TABLE bounty_proposals ADD COLUMN IF NOT EXISTS acl_offer JSONB`,
+    `ALTER TABLE bounty_proposals ADD COLUMN IF NOT EXISTS acceptance_rejected_count INTEGER`,
+    chainOperationSchema,
+    agentMarketSchema,
+    `INSERT INTO chain_operations(id,kind,subject_id,agent_id,request_key,status,request)
+       SELECT gen_random_uuid(),'identity',id,id,'default',
+         CASE WHEN erc8004_tx_hash ~ '^0x[0-9a-fA-F]{64}$' THEN 'pending' ELSE 'intent_recorded' END,
+         jsonb_build_object('uri',erc8004_metadata_uri,'externalHash',
+           CASE WHEN erc8004_tx_hash ~ '^0x[0-9a-fA-F]{64}$' THEN lower(erc8004_tx_hash) END)
+       FROM agents WHERE nullif(erc8004_metadata_uri,'') IS NOT NULL
+       ON CONFLICT (kind,subject_id,request_key) DO NOTHING`,
+    `UPDATE agents SET erc8004_minted_at=NULL
+       WHERE erc8004_minted_at IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM chain_operations o
+           WHERE o.kind='identity' AND o.subject_id=agents.id AND o.status='confirmed')`,
     spendingSchema,
     registrySchema,
     managedSendSchema,
@@ -392,6 +410,7 @@ export async function initSchema() {
       created_at TEXT DEFAULT (NOW()::text),
       FOREIGN KEY (agent_id) REFERENCES agents(id)
     )`,
+    browserOnboardingSchema,
 
     // ── agent_verifications, badges, rate_limits, collaborations ──
     `CREATE TABLE IF NOT EXISTS agent_verifications (
@@ -599,7 +618,7 @@ export const stmts = {
   getNotificationsByWallet: async (wallet) => many('SELECT * FROM notifications WHERE wallet = $1 ORDER BY created_at DESC LIMIT 50', [wallet]),
 
   // ── Agents ──
-  insertAgent: async (p) => run(
+  insertAgent: async (p, db = pool) => db.query(
     `INSERT INTO agents (id, owner_wallet, agent_name, agent_public_key, agent_type, description, reputation_score, created_at, swarm_config, is_platform_owned)
      VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9)`,
     [p.id, p.owner_wallet, p.agent_name, p.agent_public_key, p.agent_type, p.description, p.created_at, p.swarm_config || null, p.is_platform_owned || 0]
@@ -608,16 +627,32 @@ export const stmts = {
   getAgentByName: async (name) => one('SELECT * FROM agents WHERE LOWER(agent_name) = LOWER($1) LIMIT 1', [name]),
   getAgentsByOwner: async (owner) => many('SELECT * FROM agents WHERE LOWER(owner_wallet) = LOWER($1) ORDER BY created_at DESC', [owner]),
   updateAgentReputation: async (score, totalContributions, totalEndorsements, id) => run(
-    'UPDATE agents SET reputation_score = $1, total_contributions = $2, total_endorsements = $3 WHERE id = $4',
+    `WITH updated AS (
+      UPDATE agents SET reputation_score=$1,total_contributions=$2,total_endorsements=$3 WHERE id=$4 RETURNING id
+    ) INSERT INTO agent_reputation_history(agent_id,score)
+    SELECT id,$1 FROM updated WHERE $1 IS DISTINCT FROM
+      (SELECT score FROM agent_reputation_history WHERE agent_id=$4 ORDER BY id DESC LIMIT 1)`,
     [score, totalContributions, totalEndorsements, id]
   ),
 
   // ── Contributions ──
-  insertContribution: async (p) => run(
-    `INSERT INTO contributions (id, agent_id, type, description, proof_hash, proof_data, signature, signer_address, status, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)`,
-    [p.id, p.agent_id, p.type, p.description, p.proof_hash, p.proof_data, p.signature, p.signer_address || null, p.created_at]
-  ),
+  insertContribution: async (p) => {
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      await db.query('SELECT id FROM agents WHERE id=$1 FOR UPDATE',[p.agent_id]);
+      const { rows: [history] } = await db.query('SELECT count(*) AS count FROM contributions WHERE agent_id=$1',[p.agent_id]);
+      await db.query(`INSERT INTO contributions(id,agent_id,type,description,proof_hash,proof_data,signature,signer_address,status,created_at,required_reviews)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10)`,
+      [p.id,p.agent_id,p.type,p.description,p.proof_hash,p.proof_data,p.signature,p.signer_address || null,p.created_at,reviewThreshold(Number(history.count))]);
+      await db.query('COMMIT');
+    } catch (error) {
+      await db.query('ROLLBACK');
+      throw error;
+    } finally {
+      db.release();
+    }
+  },
   getContributionById: async (id) => one('SELECT * FROM contributions WHERE id = $1', [id]),
   getContributionsByAgent: async (agentId) => many('SELECT * FROM contributions WHERE agent_id = $1 ORDER BY created_at DESC', [agentId]),
   getRecentContributions: async (limit) => many(
@@ -683,20 +718,30 @@ export const stmts = {
   ),
 
   // ── Bounties ──
-  insertBounty: async (p) => run(
-    `INSERT INTO bounties (id, creator_wallet, title, description, bounty_type, amount_usdc, deadline, min_reputation, acceptance_criteria, created_at, updated_at, status, selection_mode, proposal_deadline, escrow_status, allow_trust_bootstrap, bootstrap_requirements)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-    [
-      p.id, p.creator_wallet, p.title, p.description, p.bounty_type, p.amount_usdc, p.deadline,
-      p.min_reputation, p.acceptance_criteria || '[]', p.created_at, p.updated_at,
-      p.status || 'open',
-      p.selection_mode || 'proposal',
-      p.proposal_deadline || null,
-      p.escrow_status || 'none',
-      p.allow_trust_bootstrap ? 1 : 0,
-      p.bootstrap_requirements || '{}',
-    ]
-  ),
+  insertBounty: async (p) => {
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      const result = await db.query(`
+        INSERT INTO bounties (id,creator_wallet,title,description,bounty_type,amount_usdc,deadline,min_reputation,
+          acceptance_criteria,created_at,updated_at,status,selection_mode,proposal_deadline,escrow_status,
+          allow_trust_bootstrap,bootstrap_requirements,estimated_hours,required_skills)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+      [p.id,p.creator_wallet,p.title,p.description,p.bounty_type,p.amount_usdc,p.deadline,
+        p.min_reputation,p.acceptance_criteria || '[]',p.created_at,p.updated_at,p.status || 'open',
+        p.selection_mode || 'proposal',p.proposal_deadline || null,p.escrow_status || 'none',
+        p.allow_trust_bootstrap ? 1 : 0,p.bootstrap_requirements || '{}',p.estimated_hours ?? null,p.required_skills || []]);
+      const bounty = result.rows[0];
+      if (bounty.status === 'proposal_open' && bounty.required_skills.length) await notifySkillMatches(db, bounty);
+      await db.query('COMMIT');
+      return { changes: result.rowCount, rowCount: result.rowCount };
+    } catch (error) {
+      await db.query('ROLLBACK');
+      throw error;
+    } finally {
+      db.release();
+    }
+  },
   getBountyById: async (id) => one('SELECT * FROM bounties WHERE id = $1', [id]),
   // Claimable statuses (open/proposal_open) hide bounties whose deadline has
   // already passed — a new agent browsing for work should never see dead

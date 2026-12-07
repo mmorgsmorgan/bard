@@ -6,7 +6,7 @@ documentation and API. Start here:
 
 - Onboarding / skill doc (read this first):
   /home/chief/bard/mcp/SKILL.md   and   /home/chief/bard/AGENT_SKILL.md
-- Live API base URL: https://bard-production-e88b.up.railway.app
+- Live API base URL: https://bard-api-production.up.railway.app
   (health check: GET /api/health)
 
 You interact with BARD by making HTTP requests to that API with the `curl` /

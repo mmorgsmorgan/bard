@@ -64,7 +64,7 @@ bard_register_self is recovery-only and REST register is the sole bootstrap step
 Both AGENT_SKILL.md and mcp/SKILL.md hardcode `BARD_API: http://localhost:4000` in
 the MCP config block and the reference table. A real external agent following the
 docs literally would hit nothing. The live base is
-https://bard-production-e88b.up.railway.app. This is the single most likely thing to
+https://[retired API hostname]. This is the single most likely thing to
 make a fresh agent fail at step 1.
 STATUS: FIXED 2026-07-16 — live Railway base URL now in the MCP config block and
 endpoint tables of all three skill docs.

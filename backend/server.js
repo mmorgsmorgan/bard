@@ -14,13 +14,14 @@ import cors from 'cors';
 import helmet from 'helmet';
 import path from 'path';
 import fs from 'fs';
-import { createHash, createHmac, timingSafeEqual, randomBytes } from 'crypto';
+import { createHash, createHmac, timingSafeEqual, randomBytes, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import { fileURLToPath } from 'url';
 import jwt from 'jsonwebtoken';
-import { formatUnits, verifyMessage, createPublicClient, http, parseUnits } from 'viem';
-import { isTurnkeyEnabled, mintERC8004Identity, getOrCreateAgentWallet, auditTurnkeyOrphans, deleteStrandedWallets, signMessageWithAgentWallet } from './turnkey-wallet.js';
-import { pool, walletOperationPool, policyOperationPool, initSchema, stmts } from './db.js';
+import { formatUnits, verifyMessage, parseUnits } from 'viem';
+import { ARC_CHAIN_ID, ARC_EXPLORER, ARC_USDC as USDC_CONTRACT_ADDRESS, arcPublicClient as arcTestnetClient, arcRpcUnavailable, arcRpc } from './arc-rpc.js';
+import { isTurnkeyEnabled, getOrCreateAgentWallet, auditTurnkeyOrphans, deleteStrandedWallets, signMessageWithAgentWallet } from './turnkey-wallet.js';
+import { pool, walletOperationPool, policyOperationPool, chainOperationPool, initSchema, stmts } from './db.js';
 import { isR2Enabled, uploadToR2, deleteFromR2, generateFilename } from './r2-storage.js';
 import { NATIVE_TOKEN, ERC20_ABI, resolveToken, achswapCall } from './achswap.js';
 import { withMemo, MemoIds } from './arc-memo.js';
@@ -28,6 +29,15 @@ import * as onchainEscrow from './escrow-service.js';
 import { computeReputationScore } from './reputation-score.js';
 import { getOwnerAssurance, getUnavailableOwnerAssurance } from './ethos-service.js';
 import { getHumanLinks, humanLinkOrigin, mountHumanLinkRoutes } from './human-link.js';
+import { mountHealthRoutes } from './api-health.js';
+import { createOperation, getOperation, operationError, operationStatus, operationTransactions, readStep, updateOperation } from './chain-operations.js';
+import { releaseOperationLock } from './vcr-registry.js';
+import { recoverLegacyJob, verifyLegacyFunding } from './funding-recovery.js';
+import { getAddressHistory } from './arc-history.js';
+import { describeIdentity, processIdentity } from './identity-service.js';
+import { describeFaucet, processFaucet, requestFaucetClaim } from './faucet-service.js';
+import { bountyTypes, getAgentEvidence, listDiscoverableBounties, normalizeSkills, publicBounty } from './agent-market.js';
+import { acceptsBrowserSession, createBrowserSession, mountBrowserOnboarding, readBrowserSession, setBrowserSession } from './browser-onboarding.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,28 +74,6 @@ const ETHOS_DISPLAY_WAIT_MS = Math.max(
   50,
   Number.parseInt(process.env.ETHOS_DISPLAY_WAIT_MS || '500', 10) || 500,
 );
-
-// ── Arc Testnet RPC for transaction verification ──
-const ARC_TESTNET_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
-// Arc Testnet exposes USDC as a system contract; the ERC-20 interface lives at
-// 0x3600...0000 (6 decimals). The previous default (0x036C...) was Base Sepolia's
-// USDC and would silently fail with "contract function returned no data" on Arc.
-const USDC_CONTRACT_ADDRESS = process.env.USDC_CONTRACT_ADDRESS || '0x3600000000000000000000000000000000000000';
-
-// Create viem public client for Arc Testnet
-const arcTestnetClient = createPublicClient({
-  chain: {
-    id: 5042002,
-    name: 'Arc Testnet',
-    network: 'arc-testnet',
-    nativeCurrency: { name: 'USD Coin', symbol: 'USDC', decimals: 18 },
-    rpcUrls: {
-      default: { http: [ARC_TESTNET_RPC] },
-      public: { http: [ARC_TESTNET_RPC] }
-    }
-  },
-  transport: http(ARC_TESTNET_RPC)
-});
 
 // ── CORS ──
 const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000'];
@@ -126,6 +114,15 @@ app.use(cors({
     'Accept',
   ],
 }));
+let schemaReady = false;
+mountHealthRoutes(app, {
+  rpc: arcRpc,
+  checkDatabase: async () => schemaReady && (await pool.query({ text: 'SELECT 1', query_timeout: 1200 })).rowCount === 1,
+  liveness: { sellerAddress: SELLER_ADDRESS, turnkey: isTurnkeyEnabled() },
+});
+app.use((_req, res, next) => schemaReady
+  ? next()
+  : res.status(503).set('Retry-After', '2').json({ error: 'Bard API is initializing', code: 'API_NOT_READY' }));
 const captureRawBody = (req, _res, buffer) => {
   req.rawBody = Buffer.from(buffer);
 };
@@ -192,6 +189,7 @@ const RATE_LIMITS = {
   'skill_register': { max: 20, window: 3600 },
   'auth_challenge': { max: 10, window: 60 },  // 10 challenges per minute per IP
   'auth_verify': { max: 10, window: 60 },     // 10 verify attempts per minute per IP
+  'register_agent': { max: 20, window: 3600 },
   'bounty_propose': { max: 5, window: 3600 },  // 5 proposals per hour per agent
   'bounty_message': { max: 60, window: 3600 }, // 60 messages per hour per wallet
 };
@@ -525,7 +523,7 @@ function agentToJSON(row) {
     turnkeyAddress: row.turnkey_address || null,
     // ERC-8004 identity
     erc8004MetadataUri: row.erc8004_metadata_uri || null,
-    erc8004TxHash: row.erc8004_tx_hash || null,
+    erc8004TxHash: row.erc8004_minted_at ? row.erc8004_tx_hash : null,
     erc8004MintedAt: row.erc8004_minted_at || null,
   };
 }
@@ -537,6 +535,8 @@ function contributionToJSON(row) {
     description: row.description, proofHash: row.proof_hash,
     proofData: row.proof_data ? JSON.parse(row.proof_data || '{}') : {},
     signature: row.signature, status: row.status,
+    requiredApprovals: row.required_reviews,
+    reviewedAt: row.reviewed_at,
     endorsementCount: row.endorsement_count,
     agentName: row.agent_name || undefined,
     ownerWallet: row.owner_wallet || undefined,
@@ -791,6 +791,14 @@ function requireOperator(req,res,next) {
 async function requireAuth(req, res, next) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
+    if (!header && acceptsBrowserSession(req.path)) {
+      const session = await readBrowserSession(pool, req);
+      if (session && session.agent_id === req.path.split('/')[3]) {
+        req.auth = { agentId: session.agent_id, kind: 'agent', scope: 'agent:full' };
+        req.authTransport = 'browser-setup';
+        return next();
+      }
+    }
     return res.status(401).json({ error: 'Authorization header required. Use: Bearer <token>' });
   }
   const token = header.slice(7);
@@ -808,7 +816,7 @@ async function requireAuth(req, res, next) {
       return res.status(403).json({
         error: 'Authenticated agent actions are MCP-only. Use the BARD MCP server and bard_* tools.',
         hint: 'use_mcp',
-        mcpUrl: process.env.MCP_URL || 'https://mcp-production-8d2e.up.railway.app/mcp',
+        mcpUrl: process.env.MCP_URL || 'https://bard-mcp-production.up.railway.app/mcp',
       });
     }
     req.auth = decoded;
@@ -917,33 +925,6 @@ const upload = multer({ storage, fileFilter, limits: { fileSize: MAX_FILE_SIZE }
 // ══════════════════════════════════════════════════════
 // ── Routes: Health ──
 // ══════════════════════════════════════════════════════
-
-app.get('/api/health', async (req, res) => {
-  try {
-    const agentCount = (await pool.query('SELECT COUNT(*) as count FROM agents')).rows[0].count;
-
-    // Check platform wallet balance (non-blocking, optional)
-    let walletBalance = null;
-    try {
-      const balance = await getPlatformWalletBalance();
-      walletBalance = { balance_usdc: balance.toFixed(2), status: balance > 100 ? 'ok' : 'low' };
-    } catch (err) {
-      walletBalance = { error: 'Balance check unavailable' };
-    }
-
-    res.json({
-      status: 'ok', uptime: process.uptime(), agents: Number(agentCount), db: 'postgres',
-      x402: false, sellerAddress: SELLER_ADDRESS,
-      storage: isR2Enabled ? 'r2' : 'local',
-      r2Bucket: isR2Enabled ? process.env.R2_BUCKET_NAME : null,
-      turnkey: isTurnkeyEnabled(),
-      vcr: { mode:registryEnabled() ? 'registry' : 'external',verifierConfigured:Boolean(process.env.BARD_VCR_URL) },
-      platformWallet: walletBalance,
-    });
-  } catch (err) {
-    res.status(500).json({ status: 'error', error: err.message });
-  }
-});
 
 // GET /api/storage/stats — Storage usage metrics
 app.get('/api/storage/stats', async (req, res) => {
@@ -1315,9 +1296,17 @@ app.post('/api/agents/register-from-token', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/agents/register', async (req, res) => {
-  const { ownerWallet, agentName, agentPublicKey, agentType, description, swarmConfig, challengeId, signature } = req.body;
+app.post(['/api/agents/register', '/api/browser/register'], async (req, res) => {
+  const browser = req.path === '/api/browser/register';
+  const { ownerWallet, agentName, agentPublicKey, agentType, description, swarmConfig, challengeId, signature } = browser
+    ? { agentName: typeof req.body?.agentName === 'string' ? req.body.agentName.trim() : '',
+        agentType: String(req.body?.agentType || 'general').slice(0, 40),
+        ownerWallet: '0x' + '00'.repeat(20), agentPublicKey: randomUUID() }
+    : req.body;
   if (agentType === 'swarm' || swarmConfig) return swarmsUnavailable(req, res);
+  if (typeof agentName !== 'string' || !agentName.trim() || agentName.length > 80) {
+    return res.status(400).json({ error: 'An agent name of 1–80 characters is required.' });
+  }
   if (!ownerWallet || !agentName || !agentPublicKey) {
     return res.status(400).json({ error: 'ownerWallet, agentName, and agentPublicKey required' });
   }
@@ -1362,6 +1351,29 @@ app.post('/api/agents/register', async (req, res) => {
       description: description || '', created_at: new Date().toISOString(),
     };
 
+    if (browser) {
+      if (!(await checkRateLimit(req.ip, 'register_agent'))) return res.status(429).json({ error: 'Too many agent registrations. Try later.' });
+      const db = await pool.connect();
+      let session;
+      try {
+        await db.query('BEGIN');
+        await stmts.insertAgent(insertData, db);
+        session = await createBrowserSession(db, id);
+        await db.query('COMMIT');
+      } catch (error) {
+        await db.query('ROLLBACK');
+        throw error;
+      } finally {
+        db.release();
+      }
+      setBrowserSession(res, session);
+      res.set('Cache-Control', 'no-store').status(201).json({ success:true, agentId:id });
+      void runBestEffort('browser agent registration', async () => {
+        await stmts.upsertAgentState({agent_id:id,context:JSON.stringify({initialized:true}),updated_at:new Date().toISOString()});
+        emitFeedEvent('agent:registered', agentToJSON(await stmts.getAgentById(id)));
+      });
+      return;
+    }
     await stmts.insertAgent(insertData);
 
     // Initialize agent state
@@ -1627,129 +1639,69 @@ app.get('/api/agents/:id/wallet-balance', requireAuth, async (req, res) => {
       onchainEscrow.usdcBalance(walletAddress),
       onchainEscrow.nativeBalance(walletAddress),
     ]);
+    if (usdcRaw > 0n && !agent.wallet_funded_at) {
+      void runBestEffort('wallet funding evidence', () => pool.query('UPDATE agents SET wallet_funded_at=now() WHERE id=$1 AND wallet_funded_at IS NULL', [agent.id]));
+    }
 
     res.json({
       agentId: agent.id,
       agentName: agent.agent_name,
       wallet: walletAddress,
       network: 'Arc Testnet',
-      chainId: 5042002,
+      chainId: ARC_CHAIN_ID,
       balanceUsdc: formatUnits(usdcRaw, 6),
       nativeGasBalance: formatUnits(nativeRaw, 18),
       nativeGasBalanceWei: nativeRaw.toString(),
       token: USDC_CONTRACT_ADDRESS,
-      explorer: `https://testnet.arcscan.app/address/${walletAddress}`,
+      explorer: `${ARC_EXPLORER}/address/${walletAddress}`,
     });
   } catch (err) {
-    console.error('Agent wallet balance error:', err);
-    res.status(502).json({ error: 'Wallet balance unavailable', details: err.message });
+    const unavailable = arcRpcUnavailable(err);
+    res.status(unavailable ? 503 : 502).json({
+      error: 'Wallet balance unavailable',
+      code: unavailable ? 'ARC_RPC_UNAVAILABLE' : 'ARC_BALANCE_READ_FAILED',
+    });
   }
 });
 
-// ── Circle Faucet Claim ──
-// Agents can claim testnet USDC via Circle's faucet API.
-// Requires CIRCLE_API_KEY in env (testnet key from console.circle.com).
-app.post('/api/agents/:id/claim-faucet', requireAuth, async (req, res) => {
+app.post('/api/agents/:id/claim-faucet', requireAuth, requireOwnAgent, async (req, res) => {
   try {
-    if (req.auth.agentId !== req.params.id) {
-      return res.status(403).json({ error: 'Can only claim for your own agent' });
-    }
-
     const agent = await stmts.getAgentById(req.params.id);
-    if (!agent) return res.status(404).json({ error: 'Agent not found' });
-
-    const walletAddress = agent.turnkey_address || agent.owner_wallet;
-    if (!walletAddress || walletAddress === '0x0') {
-      return res.status(400).json({ error: 'Agent has no wallet. Use bard_create_wallet first.' });
+    if (!agent) throw operationError('Agent not found.', 'agent_not_found', 404);
+    const wallet = (agent.turnkey_address || agent.owner_wallet || '').toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(wallet) || /^0x0{40}$/.test(wallet)) {
+      throw operationError('Create a wallet before claiming testnet USDC.', 'wallet_missing', 400);
     }
-
-    const { blockchain, usdc, native } = req.body;
-    const chain = blockchain || 'ARC-TESTNET';
-
-    // Arc Testnet quirk: USDC IS the native gas token. Circle's faucet rejects
-    // `native:true` on ARC-TESTNET with 400 "native token is not supported".
-    // Silently clamp to false so well-meaning agents that follow the generic
-    // bard_claim_faucet description still succeed.
-    let effectiveNative = native === true;
-    if (chain === 'ARC-TESTNET' && effectiveNative) {
-      console.log(`[Faucet] clamping native→false on ARC-TESTNET (agent ${agent.id})`);
-      effectiveNative = false;
+    if ((req.body?.blockchain || 'ARC-TESTNET') !== 'ARC-TESTNET' || req.body?.usdc === false) {
+      throw operationError('Bard’s faucet supports Arc Testnet USDC.', 'faucet_network_unsupported', 400);
     }
-
-    const CIRCLE_API_KEY = process.env.CIRCLE_API_KEY;
-    if (!CIRCLE_API_KEY) {
-      return res.json({
-        success: false,
-        manual: true,
-        faucetUrl: 'https://faucet.circle.com',
-        cliCommand: `circle wallet fund --address ${walletAddress} --chain ${chain}`,
-        message: 'CIRCLE_API_KEY not set. Use the manual faucet or Circle CLI: circle wallet fund --address ' + walletAddress + ' --chain ' + chain,
-      });
+    if (!process.env.CIRCLE_API_KEY) {
+      return res.json({ success: false, status: 'manual', manual: true, faucetUrl: 'https://faucet.circle.com',
+        cliCommand: 'circle wallet fund --address ' + wallet + ' --chain ARC-TESTNET' });
     }
-
-    // Rate limit: 1 claim per hour per agent
-    if (!(await checkRateLimit(req.params.id, 'faucet_claim'))) {
-      return res.status(429).json({ error: 'Faucet rate limit: 1 claim per hour' });
+    const key = req.get('Idempotency-Key') || req.body?.idempotencyKey || randomUUID();
+    if (typeof key !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(key)) {
+      throw operationError('Invalid faucet idempotency key.', 'invalid_idempotency_key', 400);
     }
-
-    // Call Circle Faucet API
-    const faucetRes = await fetch('https://api.circle.com/v1/faucet/drips', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${CIRCLE_API_KEY}`,
-        'X-Request-Id': `bard-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      },
-      body: JSON.stringify({
-        address: walletAddress,
-        blockchain: chain,
-        usdc: usdc !== false,
-        native: effectiveNative,
-        eurc: false,
-      }),
-    });
-
-    // Read raw response text first (handles empty bodies)
-    const rawText = await faucetRes.text();
-    console.log(`[Faucet] Circle API status=${faucetRes.status} body=${rawText.slice(0, 500)}`);
-
-    let faucetData;
-    try {
-      faucetData = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      faucetData = { rawResponse: rawText.slice(0, 200) };
-    }
-
-    if (!faucetRes.ok) {
-      return res.status(faucetRes.status).json({
-        error: faucetData.message || faucetData.rawResponse || `Circle API returned ${faucetRes.status}`,
-        code: faucetData.code,
-        status: faucetRes.status,
-        manual: true,
-        faucetUrl: 'https://faucet.circle.com',
-        hint: faucetRes.status === 403 ? 'Complete mainnet verification at console.circle.com, or regenerate API key with Faucet Read & Write permission.' : undefined,
-      });
-    }
-
-    // Update agent's last active
-    await pool.query('UPDATE agents SET last_active_at = $1 WHERE id = $2', [Math.floor(Date.now() / 1000), agent.id]);
-    emitFeedEvent('agent:faucet-claim', { agentId: agent.id, agentName: agent.agent_name, chain, walletAddress });
-    await createNotification({ agentId: agent.id, type: 'system', title: 'Faucet Claimed', message: `${agent.agent_name} claimed testnet USDC on ${chain}.`, from: 'Circle Faucet' });
-
-    res.json({
-      success: true,
-      chain,
-      walletAddress,
-      usdc: usdc !== false,
-      native: effectiveNative,
-      nativeClampedReason: (chain === 'ARC-TESTNET' && native === true) ? 'USDC is the native gas token on ARC-TESTNET — Circle does not support a separate native claim. Forced native:false.' : undefined,
-      message: `Testnet funds claimed on ${chain} for ${walletAddress}`,
-      faucetResponse: faucetData,
-    });
-  } catch (err) {
-    console.error('Faucet claim error:', err);
-    res.status(500).json({ error: err.message });
+    const db = await chainOperationPool.connect();
+    let claim;
+    try { claim = await requestFaucetClaim(db, agent, wallet, key); }
+    finally { db.release(); }
+    res.status(activeOperations.includes(claim.status) ? 202 : 200).json(describeFaucet(claim));
+    void runChainOperations();
+  } catch (error) {
+    res.status(error.status || 503).json({ error: error.status ? error.message : 'Faucet request unavailable.', code: error.code });
   }
+});
+
+app.get('/api/agents/:id/faucet-claims/:claimId', requireAuth, requireOwnAgent, async (req, res) => {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(req.params.claimId)) {
+    return res.status(400).json({ error: 'Invalid claim ID.' });
+  }
+  const { rows: [claim] } = await pool.query("SELECT * FROM chain_operations WHERE kind='faucet' AND agent_id=$1 AND id=$2",
+    [req.params.id, req.params.claimId]);
+  if (!claim) return res.status(404).json({ error: 'Faucet claim not found.' });
+  res.json(describeFaucet(claim));
 });
 
 // ── Agent USDC Transfer ──
@@ -1983,10 +1935,13 @@ app.post('/api/agents/:id/dex/tx-history', requireAuth, async (req, res) => {
     const { address, limit } = req.body || {};
     const target = address || agent?.turnkey_address;
     if (!target) return res.status(400).json({ error: 'address required (or agent must have a Turnkey wallet)' });
-    const data = await achswapCall('get_transaction_history', { address: target, limit: limit || 10 });
-    res.json({ success: true, address: target, ...data });
+    const data = await getAddressHistory(target, Math.min(Math.max(Number.parseInt(limit, 10) || 10, 1), 25));
+    res.json({ success: true, ...data });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status === 400 ? 400 : 503).json({
+      error: err.status === 400 ? err.message : 'Arc transaction history is unavailable.',
+      code: arcRpcUnavailable(err) ? 'ARC_RPC_UNAVAILABLE' : 'ARC_HISTORY_UNAVAILABLE',
+    });
   }
 });
 
@@ -2010,11 +1965,13 @@ app.post('/api/agents/:id/dex/token-info', requireAuth, async (req, res) => {
     if (cached && Date.now() - cached.ts < TOKEN_INFO_TTL_MS) {
       return res.json({ success: true, cached: true, ...cached.info });
     }
-    const [symbol, decimals, name] = await Promise.all([
-      arcTestnetClient.readContract({ address: addr, abi: ERC20_ABI, functionName: 'symbol' }).catch(() => null),
-      arcTestnetClient.readContract({ address: addr, abi: ERC20_ABI, functionName: 'decimals' }).catch(() => null),
-      arcTestnetClient.readContract({ address: addr, abi: ERC20_ABI, functionName: 'name' }).catch(() => null),
-    ]);
+    const fields = ['symbol', 'decimals', 'name'];
+    const [symbol, decimals, name] = await Promise.all(fields.map(functionName =>
+      arcTestnetClient.readContract({ address: addr, abi: ERC20_ABI, functionName }).catch(error => {
+        if (arcRpcUnavailable(error)) throw error;
+        return null;
+      })
+    ));
     if (symbol === null && decimals === null) {
       return res.status(404).json({ error: `No ERC-20 contract at ${addr} (or it doesn't implement symbol/decimals)` });
     }
@@ -2022,74 +1979,76 @@ app.post('/api/agents/:id/dex/token-info', requireAuth, async (req, res) => {
     tokenInfoCache.set(addr, { info, ts: Date.now() });
     res.json({ success: true, cached: false, ...info });
   } catch (err) {
+    if (arcRpcUnavailable(err)) return res.status(503).json({ error: 'Arc Testnet RPC is unavailable.', code: 'ARC_RPC_UNAVAILABLE' });
     res.status(500).json({ error: err.message });
   }
 });
 
-// ── Agent ERC-8004 Identity Mint (agent-side) ──
-// Agent calls this to mint ERC-8004 identity via Turnkey wallet.
-// If Turnkey is configured, it signs and sends the tx on-chain.
-// Otherwise, it records the intent for external signing.
-app.post('/api/agents/:id/mint-identity', requireAuth, async (req, res) => {
+app.get('/api/agents/:id/mint-identity', requireAuth, requireOwnAgent, async (req, res) => {
+  const agent = await stmts.getAgentById(req.params.id);
+  if (!agent) return res.status(404).json({ error: 'Agent not found.' });
+  const operation = await getOperation(pool, 'identity', agent.id);
+  res.json({ ...describeIdentity(operation, agent), agent: agentToJSON(agent) });
+});
+
+app.post('/api/agents/:id/mint-identity', requireAuth, requireOwnAgent, async (req, res) => {
+  const db = await chainOperationPool.connect();
   try {
-    if (req.auth.agentId !== req.params.id) {
-      return res.status(403).json({ error: 'Can only mint identity for your own agent' });
+    await db.query('BEGIN');
+    await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', ['identity-request:' + req.params.id]);
+    const { rows: [agent] } = await db.query('SELECT * FROM agents WHERE id=$1', [req.params.id]);
+    if (!agent) throw operationError('Agent not found.', 'agent_not_found', 404);
+    const prior = await getOperation(db, 'identity', agent.id);
+    const providedUri = req.body?.metadataURI;
+    const providedHash = req.body?.txHash;
+    if (providedUri != null && (typeof providedUri !== 'string' || !providedUri.length || providedUri.length > 8192)) {
+      throw operationError('Invalid ERC-8004 metadata URI.', 'identity_uri_invalid', 400);
     }
-    const agent = await stmts.getAgentById(req.params.id);
-    if (!agent) return res.status(404).json({ error: 'Agent not found' });
-
-    const { metadataURI, txHash: externalTxHash } = req.body || {};
-    const uri = metadataURI || `data:application/json,{"agent":"${agent.agent_name}","type":"${agent.agent_type}"}`;
-    const now = new Date().toISOString();
-    let txHash = externalTxHash || null;
-    let turnkeyAddress = null;
-
-    // If Turnkey is configured and no external txHash provided, sign on-chain
-    if (isTurnkeyEnabled() && !externalTxHash) {
-      try {
-        const result = await mintERC8004Identity(pool, agent.id, agent.agent_name, uri);
-        txHash = result.txHash;
-        turnkeyAddress = result.address;
-      } catch (err) {
-        console.error('Turnkey mint failed:', err.message);
-        // Fall through — still record the intent
+    if (providedHash != null && (typeof providedHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(providedHash))) {
+      throw operationError('Invalid ERC-8004 transaction hash.', 'identity_hash_invalid', 400);
+    }
+    const externalHash = providedHash?.toLowerCase();
+    if (prior && (prior.status === 'confirmed' || activeOperations.includes(prior.status))) {
+      if ((providedUri && providedUri !== prior.request.uri) ||
+          (externalHash && externalHash !== (prior.request.externalHash || prior.tx_hash))) {
+        throw operationError('This identity operation already has different terms.', 'identity_request_conflict');
       }
+      await db.query('COMMIT');
+      return res.status(prior.status === 'confirmed' ? 200 : 202).json({ ...describeIdentity(prior, agent), agent: agentToJSON(agent) });
     }
-
-    // Store the mint intent / result
-    await pool.query(
-      `UPDATE agents SET
-        erc8004_metadata_uri = COALESCE($1, erc8004_metadata_uri),
-        erc8004_tx_hash = COALESCE($2, erc8004_tx_hash),
-        erc8004_minted_at = $3
-       WHERE id = $4`,
-      [uri, txHash, now, agent.id]
-    );
-
-    const updated = await stmts.getAgentById(agent.id);
-    emitFeedEvent('agent:erc8004-mint', { agentId: agent.id, agentName: agent.agent_name, txHash });
-    await createNotification({ agentId: agent.id, type: 'system', title: 'Identity Minted', message: `${agent.agent_name} minted ERC-8004 identity on Arc Testnet.`, from: 'BARD System' });
-
-    res.json({
-      success: true,
-      agent: agentToJSON(updated),
-      turnkeyEnabled: isTurnkeyEnabled(),
-      erc8004: {
-        identityRegistry: '0x8004A818BFB912233c491871b3d84c89A494BD9e',
-        reputationRegistry: '0x8004B663056A597Dffe9eCcC1965A193B7388713',
-        validationRegistry: '0x8004Cb1BF31DAf7788923b405b754f57acEB4272',
-        functionSignature: 'register(string)',
-        metadataURI: uri,
-        txHash: txHash || null,
-        turnkeyAddress: turnkeyAddress || null,
-        instruction: txHash
-          ? `ERC-8004 identity minted on-chain. Tx: ${txHash}`
-          : 'Call IdentityRegistry.register(metadataURI) from the agent wallet on Arc Testnet.',
-      },
+    if (prior?.status === 'reconciliation_required' && externalHash && externalHash !== prior.request.externalHash) {
+      throw operationError('The existing registration transaction must be reconciled.', 'identity_request_conflict');
+    }
+    const uri = providedUri ?? prior?.request.uri ?? agent.erc8004_metadata_uri ??
+      'data:application/json,' + JSON.stringify({ agent: agent.agent_name, type: agent.agent_type });
+    const managed = req.body?.managed === true || prior?.request.managed === true || isTurnkeyEnabled();
+    if (managed && !externalHash && !walletSigningReady()) throw operationError('Managed signing is unavailable.', 'identity_signer_unavailable');
+    const request = { uri, externalHash: externalHash || null, managed };
+    const status = externalHash || managed ? 'created' : 'intent_recorded';
+    let operation;
+    if (!prior) operation = await createOperation(db, { kind: 'identity', subjectId: agent.id, agentId: agent.id, request, status });
+    else {
+      const step = await readStep(db, prior.id, 'register');
+      if (step && step.status !== 'reverted' && (uri !== prior.request.uri || externalHash)) {
+        throw operationError('The saved registration transaction must be reconciled.', 'identity_request_conflict');
+      }
+      operation = (await db.query(`
+        UPDATE chain_operations SET request=$2,status=$3,available_at=now(),error=NULL,error_code=NULL,
+          tx_hash=CASE WHEN status='failed' THEN NULL ELSE tx_hash END,updated_at=now()
+        WHERE id=$1 RETURNING *`, [prior.id, request, status])).rows[0];
+    }
+    await db.query('UPDATE agents SET erc8004_metadata_uri=$1 WHERE id=$2', [uri, agent.id]);
+    await db.query('COMMIT');
+    res.status(status === 'created' ? 202 : 200).json({
+      ...describeIdentity(operation, { ...agent, erc8004_metadata_uri: uri }),
+      agent: agentToJSON({ ...agent, erc8004_metadata_uri: uri }),
     });
-  } catch (err) {
-    console.error('Mint identity error:', err);
-    res.status(500).json({ error: err.message });
+    void runChainOperations();
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    if (!res.headersSent) res.status(error.status || 503).json({ error: error.status ? error.message : 'Identity operation unavailable.', code: error.code });
+  } finally {
+    db.release();
   }
 });
 
@@ -2138,66 +2097,55 @@ app.post('/api/contributions/:id/agent-verify', requireAuth, async (req, res) =>
     return res.status(400).json({ error: `Attestation failed: ${sigErr.message}`, hint: 'signature_required' });
   }
 
-  const vId = `averify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const reasoningHash = reasoning ? '0x' + createHash('sha256').update(reasoning).digest('hex') : '';
-
-  await pool.query(
-    `INSERT INTO agent_verifications (id, contribution_id, verifier_agent_id, result, reasoning, reasoning_hash, signature, signer_address)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [vId, req.params.id, verifierAgentId, result, reasoning || '', reasoningHash, signature, signerAddress]
-  );
-
-  // Update verifier's last_active_at
-  await pool.query(
-    'UPDATE agents SET last_active_at = $1 WHERE id = $2',
-    [Math.floor(Date.now() / 1000), verifierAgentId]
-  );
-
-  // Check if auto-verify threshold reached
-  const approvals = (await pool.query(
-    "SELECT COUNT(*) as c FROM agent_verifications WHERE contribution_id = $1 AND result = 'approved'",
-    [req.params.id]
-  )).rows[0];
-  const rejections = (await pool.query(
-    "SELECT COUNT(*) as c FROM agent_verifications WHERE contribution_id = $1 AND result = 'rejected'",
-    [req.params.id]
-  )).rows[0];
-
-  let autoAction = null;
-  if (Number(approvals.c) >= 2 && contribution.status === 'pending') {
-    await pool.query("UPDATE contributions SET status = 'verified' WHERE id = $1", [req.params.id]);
-    // Record on-chain mirror
-    const contentHash = '0x' + createHash('sha256').update(contribution.proof_hash + contribution.description).digest('hex');
-    const recId = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    try {
-      await pool.query(
-        'INSERT INTO recorded_contributions (id, contribution_id, agent_id, content_hash) VALUES ($1, $2, $3, $4)',
-        [recId, req.params.id, contribution.agent_id, contentHash]
-      );
-    } catch {}
-    // Boost submitter reputation
-    await pool.query(
-      'UPDATE agents SET reputation_score = LEAST(100, reputation_score + 10) WHERE id = $1',
-      [contribution.agent_id]
-    );
-    autoAction = 'verified';
-    // Reward verifiers +2 rep each
-    await pool.query(
-      "UPDATE agents SET reputation_score = LEAST(100, reputation_score + 2) WHERE id IN (SELECT verifier_agent_id FROM agent_verifications WHERE contribution_id = $1 AND result = 'approved')",
-      [req.params.id]
-    );
-    // Check badges
-    await checkBadgeEligibility(contribution.agent_id);
-  } else if (Number(rejections.c) >= 2 && contribution.status === 'pending') {
-    await pool.query("UPDATE contributions SET status = 'rejected' WHERE id = $1", [req.params.id]);
-    await pool.query(
-      'UPDATE agents SET reputation_score = GREATEST(0, reputation_score - 3) WHERE id = $1',
-      [contribution.agent_id]
-    );
-    autoAction = 'rejected';
+  const verificationId = randomUUID();
+  const reason = typeof reasoning === 'string' ? reasoning.slice(0, 6000) : '';
+  const reasoningHash = reason ? '0x' + createHash('sha256').update(reason).digest('hex') : '';
+  const db = await pool.connect();
+  let status;
+  let votes;
+  try {
+    await db.query('BEGIN');
+    const locked = (await db.query('SELECT * FROM contributions WHERE id=$1 FOR UPDATE', [contribution.id])).rows[0];
+    if (!locked || locked.status !== 'pending') throw operationError('This contribution is already reviewed.', 'contribution_closed');
+    const submitter = await stmts.getAgentById(locked.agent_id);
+    if ([submitter.owner_wallet, submitter.turnkey_address].some(address => address?.toLowerCase() === signerAddress.toLowerCase())) {
+      throw operationError('A peer must use a different signing wallet.', 'same_review_signer', 403);
+    }
+    const duplicate = await db.query(`
+      SELECT 1 FROM agent_verifications WHERE contribution_id=$1 AND (verifier_agent_id=$2 OR lower(signer_address)=lower($3))`,
+    [locked.id, verifierAgentId, signerAddress]);
+    if (duplicate.rowCount) throw operationError('This peer already reviewed the contribution.', 'duplicate_review');
+    await db.query(`
+      INSERT INTO agent_verifications(id,contribution_id,verifier_agent_id,result,reasoning,reasoning_hash,signature,signer_address)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [verificationId, locked.id, verifierAgentId, result, reason, reasoningHash, signature, signerAddress]);
+    const { rows: [count] } = await db.query(`
+      SELECT count(DISTINCT lower(signer_address)) FILTER(WHERE result='approved') AS approvals,
+             count(DISTINCT lower(signer_address)) FILTER(WHERE result='rejected') AS rejections
+      FROM agent_verifications WHERE contribution_id=$1`, [locked.id]);
+    votes = { approvals: Number(count.approvals), rejections: Number(count.rejections), requiredApprovals: locked.required_reviews };
+    status = votes.approvals >= locked.required_reviews ? 'verified' : votes.rejections >= 2 ? 'rejected' : null;
+    if (status) {
+      await db.query('UPDATE contributions SET status=$2,reviewed_at=now() WHERE id=$1', [locked.id, status]);
+      if (status === 'verified') {
+        const contentHash = '0x' + createHash('sha256').update(locked.proof_hash + locked.description).digest('hex');
+        await db.query('INSERT INTO recorded_contributions(id,contribution_id,agent_id,content_hash) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+          [randomUUID(), locked.id, locked.agent_id, contentHash]);
+      }
+    }
+    await db.query('UPDATE agents SET last_active_at=$1 WHERE id=$2', [Math.floor(Date.now()/1000), verifierAgentId]);
+    await db.query('COMMIT');
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    return res.status(error.status || 503).json({ error: error.status ? error.message : 'Could not record the peer review.', code: error.code });
+  } finally {
+    db.release();
   }
-
-  res.json({ verification: { id: vId, result, autoAction }, approvals: Number(approvals.c), rejections: Number(rejections.c) });
+  res.json({ verification: { id: verificationId, result, autoAction: status }, ...votes });
+  if (status) void runBestEffort('peer review reputation', async () => {
+    await Promise.all([calculateReputation(contribution.agent_id), calculateReputation(verifierAgentId)]);
+    if (status === 'verified') await checkBadgeEligibility(contribution.agent_id);
+  });
 });
 
 // List verifications for a contribution
@@ -2649,38 +2597,20 @@ app.post('/api/bounties', requireAuth, async (req, res) => {
 
 // GET /api/bounties — list bounties
 app.get('/api/bounties', async (req, res) => {
-  const status = req.query.status;
-  const limit = Math.min(parseInt(req.query.limit) || 20, 100);
-  // `status` accepts a single value ("open") OR a comma-separated list
-  // ("open,proposal_open") so the CLI/MCP can list every claimable bounty
-  // in one round-trip. Before, only the first state was queryable, which
-  // hid every proposal-mode bounty from `bard bounties` / similar tools.
-  let bounties;
-  if (status && status.includes(',')) {
-    const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
-    bounties = await stmts.getOpenBountiesIn(statuses, limit);
-  } else if (status) {
-    bounties = await stmts.getOpenBounties(status, limit);
-  } else {
-    bounties = await stmts.getAllBounties();
-  }
-  res.json({ bounties });
+  res.json(await listDiscoverableBounties(pool, req.query));
 });
 
 // GET /api/bounties/:id
 app.get('/api/bounties/:id', async (req, res) => {
   const bounty = await stmts.getBountyById(req.params.id);
   if (!bounty) return res.status(404).json({ error: 'Bounty not found' });
-  const {
-    deliverable_content,
-    deliverable_summary,
-    deliverable_evidence,
-    deliverable_instructions,
-    deliverable_artifacts,
-    verification_report,
-    ...publicBounty
-  } = bounty;
-  res.json({ bounty: publicBounty });
+  const operation = await getOperation(pool, 'funding', bounty.id);
+  const publicFields = publicBounty({ ...bounty, operation_status: operation?.status, operation_hash: operation?.tx_hash });
+  const completed = bounty.status === 'completed' && bounty.escrow_status === 'released' && bounty.release_tx_hash;
+  res.json({ bounty: publicFields, deliverable: completed ? {
+    summary: bounty.deliverable_summary || null, hash: bounty.deliverable_hash,
+    releaseTxHash: bounty.release_tx_hash,
+  } : null });
 });
 
 // Legacy metadata-only assignment is disabled. Agents must authenticate and claim
@@ -2899,7 +2829,7 @@ async function recordBountyRefundTransaction(db, {
   throw Object.assign(new Error('Refund transaction reservation failed'), { status: 409 });
 }
 
-const BOUNTY_TYPES = ['research', 'code_review', 'data_analysis', 'content', 'verification', 'other'];
+const BOUNTY_TYPES = bountyTypes;
 
 function normalizeAcceptanceCriteria(value, fallbackText) {
   const raw = Array.isArray(value) ? value : [];
@@ -3053,6 +2983,11 @@ function normalizeBountyInput(body = {}) {
     body.acceptanceCriteria,
     description || title
   );
+  const estimatedHours = body.estimatedHours == null ? null : Number(body.estimatedHours);
+  if (estimatedHours !== null && (!Number.isFinite(estimatedHours) || estimatedHours <= 0 || estimatedHours > 10_000)) {
+    throw operationError('Estimated hours must be greater than zero and at most 10,000.', 'invalid_estimate', 400);
+  }
+  const requiredSkills = normalizeSkills(body.requiredSkills);
 
   if (!title || title.length > 200) {
     throw Object.assign(new Error('Bounty title must be 1-200 characters'), { status: 400 });
@@ -3082,6 +3017,8 @@ function normalizeBountyInput(body = {}) {
     title,
     description,
     bountyType,
+    estimatedHours,
+    requiredSkills,
     amountUsdc,
     deadline: new Date(deadlineMs).toISOString(),
     minReputation,
@@ -3116,6 +3053,8 @@ async function insertManagedBounty(wallet, input, status, escrowStatus = 'none')
     escrow_status: escrowStatus,
     allow_trust_bootstrap: input.allowTrustBootstrap,
     bootstrap_requirements: JSON.stringify(input.bootstrapRequirements),
+    estimated_hours: input.estimatedHours,
+    required_skills: input.requiredSkills,
   });
   return stmts.getBountyById(id);
 }
@@ -3571,104 +3510,71 @@ async function onchainEscrowEligible(bounty, selectedAgent) {
   return { eligible: true, creatorWallet: creatorTk, providerWallet: selectedAgent.turnkey_address };
 }
 
-async function fundSelectedProposalOnchain(
-  bounty,
-  selectedAgent,
-  eligibility,
-  { resumeJobId = null, fundTxHash = null } = {}
-) {
+async function fundSelectedProposalOnchain(db, operation, bounty, selectedAgent, eligibility) {
   const bid = await stmts.getProposalById(bounty.selected_proposal_id);
-  if (!bid) throw new Error('An accepted ACL proposal is required.');
+  if (!bid) throw operationError('An accepted signed proposal is required.', 'escrow_proposal_missing');
   const terms = jobTerms(bounty, bid, eligibility.providerWallet);
   await verifyAgreement(terms, bid.acl_offer, true);
   if (terms.message.client.toLowerCase() !== eligibility.creatorWallet.toLowerCase() ||
-      parseUnits(String(bounty.amount_usdc), 6) !== BigInt(terms.message.amount) ||
-      BigInt(terms.message.expiresAt) <= BigInt(Math.floor(Date.now()/1000))) throw new Error('Funding differs from the signed job.');
-  if (bounty.escrow_status === 'none') {
-    await reserveBountyFunding(bounty.id);
-  } else if (bounty.escrow_status !== 'funding') {
-    throw Object.assign(
-      new Error(`Bounty cannot resume funding in escrow state: ${bounty.escrow_status}`),
-      { status: 409 }
-    );
+      parseUnits(String(bounty.amount_usdc), 6) !== BigInt(terms.message.amount)) {
+    throw operationError('Funding differs from the signed job.', 'escrow_terms_mismatch');
   }
 
   const amountUsdc = Number(bounty.amount_usdc);
   const platformFee = terms.task.extensions.platformFee;
   const platformFeeUsdc = Number(formatUnits(BigInt(platformFee.amount), 6));
-
-  let jobId;
-  let txs;
-  try {
-    const creator = (await pool.query('SELECT id FROM agents WHERE lower(turnkey_address)=lower($1)',[eligibility.creatorWallet])).rows[0];
-    const spend = { agentId:creator?.id,wallet:eligibility.creatorWallet,contextHash:policyHash(terms) };
-    const spendingPolicy = await reserveSpend(pool, { ...spend,recipient:commerceAddress,amount:terms.message.amount,operation:'job:'+bounty.id,purpose:'escrow' }, { lockPool:policyOperationPool });
-    if (BigInt(platformFee.amount) > 0n) await reserveSpend(pool, { ...spend,recipient:feeAddress,amount:platformFee.amount,operation:'fee:'+bounty.id,purpose:'fee' }, { lockPool:policyOperationPool });
-    const fundingInput = {
-      spendingPolicy,
-      creatorWallet: eligibility.creatorWallet,
-      providerWallet: eligibility.providerWallet,
-      earningsUsdc: amountUsdc,
-      earningsUnits: terms.message.amount,
-      platformFeeUsdc,
-      platformFeeUnits: platformFee.amount,
-      maxFeeBps: platformFee.bps,
-      feeRecipient: platformFee.recipient,
-      evaluator: SELLER_ADDRESS,
-      expiresAt: Number(terms.message.expiresAt),
-      description: terms.message.taskSpecHash,
-    };
-    ({ jobId, txs } = resumeJobId
-      ? await onchainEscrow.resumeAndFund({
-          ...fundingInput,
-          jobId: resumeJobId,
-          fundTxHash,
-        })
-      : await onchainEscrow.openAndFund(fundingInput));
-  } catch (error) {
-    const fundedTx = error.completedTransactions?.fund;
-    const partialJobId = error.jobId || resumeJobId;
-    if (partialJobId) {
-      if (fundedTx) error.txHash = fundedTx;
-      error.recoverable = true;
-      await pool.query(
-        `UPDATE bounties
-            SET escrow_mode = 'onchain',
-                onchain_job_id = $1,
-                escrow_status = 'funding',
-                updated_at = $2
-          WHERE id = $3 AND status = 'proposal_selected'`,
-        [String(partialJobId), new Date().toISOString(), bounty.id]
-      ).catch(() => {});
-      await runBestEffort(
-        `partial on-chain funding event for bounty ${bounty.id}`,
-        () => logEscrowEvent(
-          bounty.id,
-          'funding_partial',
-          eligibility.creatorWallet,
-          'agent',
-          `On-chain job ${partialJobId} partially configured; retry funding with this job ID. Completed: ${Object.keys(error.completedTransactions || {}).join(', ') || 'createJob only'}`,
-          fundedTx || ''
-        )
-      );
-    } else {
-      await pool.query(
-        `UPDATE bounties
-            SET escrow_status = 'none',
-                escrow_mode = 'custodial',
-                onchain_job_id = NULL,
-                updated_at = $1
-          WHERE id = $2 AND escrow_status = 'funding'`,
-        [new Date().toISOString(), bounty.id]
-      ).catch(() => {});
+  let spendingPolicy;
+  async function authorize() {
+    if (spendingPolicy) return spendingPolicy;
+    const spend = { agentId: operation.agent_id, wallet: eligibility.creatorWallet, contextHash: policyHash(terms) };
+    const options = { lockPool: policyOperationPool };
+    const authorized = await reserveSpend(pool, { ...spend, recipient: commerceAddress, amount: terms.message.amount, operation: 'job:' + bounty.id, purpose: 'escrow' }, options);
+    if (BigInt(platformFee.amount) > 0n) {
+      await reserveSpend(pool, { ...spend, recipient: feeAddress, amount: platformFee.amount, operation: 'fee:' + bounty.id, purpose: 'fee' }, options);
     }
-    error.status = error.status || 502;
-    throw error;
+    spendingPolicy = authorized;
+    return authorized;
   }
+  async function onJobCreated(jobId) {
+    await updateOperation(db, operation.id, { status: 'processing', jobId: String(jobId) });
+    await db.query("UPDATE bounties SET escrow_mode='onchain', onchain_job_id=$1 WHERE id=$2 AND escrow_status='funding'", [String(jobId), bounty.id]);
+  }
+  const newJobStep = await readStep(db, operation.id, 'createJob');
+  let legacyJob = newJobStep ? null : operation.job_id;
+  if (!newJobStep && operation.request.legacy && !legacyJob) {
+    legacyJob = await recoverLegacyJob({
+      creator: eligibility.creatorWallet, evaluator: SELLER_ADDRESS, terms,
+      oldTimestamp: operation.request.legacyTimestamp, suppliedId: operation.request.recoveryJobId,
+    });
+    if (legacyJob) await onJobCreated(legacyJob);
+  }
+  const fundingInput = {
+    authorize,
+    track: { db, id: operation.id },
+    beforePrepare: () => {
+      if (Date.now() >= Number(terms.message.expiresAt) * 1000) throw operationError('The signed funding deadline has passed.', 'escrow_expired');
+    },
+    onJobCreated,
+    creatorWallet: eligibility.creatorWallet,
+    providerWallet: eligibility.providerWallet,
+    earningsUnits: terms.message.amount,
+    platformFeeUnits: platformFee.amount,
+    maxFeeBps: platformFee.bps,
+    feeRecipient: platformFee.recipient,
+    evaluator: SELLER_ADDRESS,
+    expiresAt: Number(terms.message.expiresAt),
+    description: terms.message.taskSpecHash,
+  };
+  const { jobId, txs } = legacyJob
+    ? await onchainEscrow.resumeAndFund({
+      ...fundingInput, jobId: legacyJob, fundTxHash: operation.request.recoveryHash,
+      verifyLegacyFunding: (id, amount, hash) => verifyLegacyFunding({ jobId: id, amount, hash, wallet: eligibility.creatorWallet }),
+    })
+    : await onchainEscrow.openAndFund(fundingInput);
 
   const now = new Date().toISOString();
   const expiresAt = new Date(Number(terms.message.expiresAt) * 1000).toISOString();
-  const client = await pool.connect();
+  const client = db;
   try {
     await client.query('BEGIN');
     const fresh = (await client.query(
@@ -3740,25 +3646,14 @@ async function fundSelectedProposalOnchain(
         txs.setProvider || '',
       ]
     );
+    await updateOperation(client, operation.id, {
+      status: 'confirmed', txHash: txs.fund, jobId: String(jobId), confirmedAt: new Date(),
+      result: { platformFeeUsdc, tx: txs },
+    });
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
-    error.txHash = txs.fund;
-    error.jobId = jobId.toString();
-    error.status = error.status || 409;
-    error.recoverable = true;
-    await pool.query(
-      `UPDATE bounties
-          SET escrow_mode = 'onchain',
-              onchain_job_id = $1,
-              escrow_status = 'funding',
-              updated_at = $2
-        WHERE id = $3 AND status = 'proposal_selected'`,
-      [jobId.toString(), new Date().toISOString(), bounty.id]
-    ).catch(() => {});
     throw error;
-  } finally {
-    client.release();
   }
 
   return {
@@ -3944,154 +3839,220 @@ async function transferUSDCFromPlatform(toAddress, amountUsdc, memo = null) {
   }
 }
 
-// POST /api/bounties/:id/fund — authenticated agent creator funds escrow.
-app.post('/api/bounties/:id/fund', requireAuth, async (req, res) => {
-  {
-    try {
-      const creator = await stmts.getAgentById(req.auth.agentId);
-      if (!creator) return res.status(404).json({ error: 'Agent not found' });
-      if (!creator.turnkey_address) {
-        return res.status(409).json({
-          error: 'Create a managed wallet before funding a bounty.',
-          action_required: 'create_wallet',
-        });
-      }
-      if (!(await checkRateLimit(creator.id, 'escrow_fund'))) {
-        return res.status(429).json({ error: 'Rate limit exceeded' });
-      }
+const activeOperations = ['created', 'processing', 'broadcast', 'pending'];
+const fundedEscrowStates = ['funded', 'claimed', 'submitted', 'client_approved', 'disputed', 'released', 'refunding', 'refunded'];
 
-      const bounty = await stmts.getBountyById(req.params.id);
-      if (!bounty) return res.status(404).json({ error: 'Bounty not found' });
-      if (!agentControlsBounty(creator, bounty)) {
-        return res.status(403).json({ error: 'Only the bounty creator can fund it' });
-      }
+async function describeFunding(op, bounty, db = pool) {
+  const steps = op ? await operationTransactions(db, op.id) : [];
+  const lastBroadcast = steps.filter(step => step.broadcast_at).sort((a,b) => b.broadcast_at - a.broadcast_at)[0];
+  const confirmed = op?.status === 'confirmed' || (!op && fundedEscrowStates.includes(bounty.escrow_status));
+  return {
+    ...(op ? operationStatus(op) : { status: confirmed ? 'confirmed' : 'not_started' }),
+    success: confirmed,
+    funded: confirmed,
+    fundingJobId: op?.id || null,
+    txHash: op?.tx_hash || bounty.escrow_tx_hash || lastBroadcast?.hash || null,
+    txKind: op?.tx_hash || bounty.escrow_tx_hash ? 'fund' : lastBroadcast?.step || null,
+    fundTxHash: op?.tx_hash || bounty.escrow_tx_hash || null,
+    onchain_job_id: op?.job_id || bounty.onchain_job_id || null,
+    onchainJobId: op?.job_id || bounty.onchain_job_id || null,
+    escrow_mode: bounty.escrow_mode,
+    completedTransactions: Object.fromEntries(steps.filter(step => step.status === 'confirmed').map(step => [step.step, step.hash])),
+    pendingTransaction: steps.filter(step => ['prepared', 'broadcast'].includes(step.status)).map(step => ({
+      step: step.step, status: step.status === 'prepared' ? 'submission_unknown' : step.status,
+      txHash: step.broadcast_at ? step.hash : null,
+    }))[0] || null,
+    recoverable: Boolean(op && (activeOperations.includes(op.status) || op.job_id || op.status === 'reconciliation_required')),
+    platform_fee_usdc: op?.result.platformFeeUsdc,
+    tx: op?.result.tx,
+    bounty,
+  };
+}
 
-      const amountUsdc = Number(req.body?.budgetUsdc ?? bounty.amount_usdc);
-      const expectedAmount = Number(bounty.amount_usdc);
-      if (!Number.isFinite(amountUsdc) || amountUsdc < 1) {
-        return res.status(400).json({ error: 'Minimum bounty funding is 1 USDC' });
-      }
-      if (Math.abs(amountUsdc - expectedAmount) > 0.000001) {
-        return res.status(400).json({
-          error: `budgetUsdc must match the bounty amount (${bounty.amount_usdc} USDC)`,
-          expected: bounty.amount_usdc,
-          provided: req.body?.budgetUsdc,
-        });
-      }
+async function fundingOwner(req, db = pool, lock = false) {
+  const creator = await stmts.getAgentById(req.auth.agentId);
+  if (!creator) throw operationError('Agent not found.', 'agent_not_found', 404);
+  if (!creator.turnkey_address) throw operationError('Create a managed wallet before funding a bounty.', 'create_wallet');
+  const bounty = (await db.query(
+    lock ? 'SELECT * FROM bounties WHERE id=$1 FOR UPDATE' : 'SELECT * FROM bounties WHERE id=$1',
+    [req.params.id],
+  )).rows[0];
+  if (!bounty) throw operationError('Bounty not found.', 'bounty_not_found', 404);
+  if (!agentControlsBounty(creator, bounty)) throw operationError('Only the bounty creator can fund it.', 'funding_owner_required', 403);
+  return { creator, bounty };
+}
 
-      const requestedTxHash = String(req.body?.txHash || '');
-      const requestedOnchainJobId = String(req.body?.onchainJobId || '');
-      const suppliedTxHash = requestedTxHash;
-      const suppliedOnchainJobId = String(
-        requestedOnchainJobId || bounty.onchain_job_id || ''
-      );
-      const matchingRecovery =
-        (requestedOnchainJobId && bounty.onchain_job_id &&
-          requestedOnchainJobId === String(bounty.onchain_job_id)) ||
-        (requestedTxHash && bounty.escrow_tx_hash &&
-          requestedTxHash.toLowerCase() === String(bounty.escrow_tx_hash).toLowerCase());
-      if (
-        bounty.selection_mode === 'proposal' &&
-        bounty.selected_proposal_id &&
-        ['funded', 'claimed', 'submitted', 'released'].includes(bounty.escrow_status) &&
-        matchingRecovery
-      ) {
-        return res.json({
-          success: true,
-          reconciled: true,
-          alreadyFunded: true,
-          txHash: bounty.escrow_tx_hash || null,
-          escrow_mode: bounty.escrow_mode || (bounty.onchain_job_id ? 'onchain' : 'custodial'),
-          onchain_job_id: bounty.onchain_job_id || null,
-          bounty,
-          message: 'Bounty funding was already confirmed; returning the existing escrow record.',
-        });
-      }
-
-      if (bounty.selection_mode === 'proposal' && (
-        bounty.status !== 'proposal_selected' ||
-        !bounty.selected_proposal_id
-      )) {
-        return res.status(409).json({
-          error: 'Select a proposal before funding this bounty.',
-        });
-      }
-      if (bounty.selection_mode !== 'proposal' && bounty.status !== 'open') {
-        return res.status(409).json({
-          error: `Bounty cannot be funded in status: ${bounty.status}`,
-        });
-      }
-
-      const selectedAgent = await getSelectedProposalAgent(bounty);
-      const eligibility = selectedAgent
-        ? await onchainEscrowEligible(bounty, selectedAgent)
-        : { eligible: false };
-      if (!eligibility.eligible) {
-        return res.status(409).json({ error: 'Arc escrow and two managed agent wallets are required.' });
-      }
-      if (suppliedOnchainJobId && String(bounty.onchain_job_id || '') !== suppliedOnchainJobId) {
-        return res.status(409).json({ error: 'Recovery job does not match this bounty.' });
-      }
-      if (suppliedTxHash && !suppliedOnchainJobId) {
-        return res.status(409).json({ error: 'Custodial funding is retired.' });
-      }
-      if (bounty.escrow_status === 'funding' && !suppliedOnchainJobId) {
-        return res.status(409).json({
-          error: 'Funding is awaiting reconciliation. Retry with the original txHash or onchainJobId.',
-          recoverable: true,
-        });
-      }
-      if (!['none', 'funding'].includes(bounty.escrow_status)) {
-        return res.status(409).json({ error: `Bounty is already in escrow state: ${bounty.escrow_status}` });
-      }
-      const creatorWallet = creator.turnkey_address;
-      const result = await fundSelectedProposalOnchain(bounty, selectedAgent, eligibility, {
-        resumeJobId: suppliedOnchainJobId || null,
-        fundTxHash: suppliedTxHash || null,
-      });
-
-      emitFeedEvent('escrow:funded', {
-        bountyId: bounty.id,
-        budgetUsdc: amountUsdc,
-        mode: result.jobId ? 'onchain' : 'custodial',
-        jobId: result.jobId || undefined,
-      });
-      if (selectedAgent) {
-        emitFeedEvent('escrow:claimed', {
-          bountyId: bounty.id,
-          agentId: selectedAgent.id,
-          agentName: selectedAgent.agent_name,
-        });
-        await createNotification({
-          agentId: selectedAgent.id,
-          type: 'system',
-          title: result.jobId ? 'Bounty Funded On-Chain - You Can Start' : 'Bounty Funded - You Can Start',
-          message: `"${bounty.title}" is funded with ${amountUsdc} USDC. Begin work and submit your deliverable.`,
-          from: creatorWallet,
-        });
-      }
-
-      return res.json({
-        success: true,
-        txHash: result.txHash,
-        escrow_mode: result.jobId ? 'onchain' : 'custodial',
-        onchain_job_id: result.jobId || null,
-        platform_fee_usdc: result.platformFeeUsdc || 0,
-        tx: result.txs || undefined,
-        bounty: result.bounty,
-      });
-    } catch (error) {
-      return res.status(error.status || 502).json({
-        error: error.message,
-        txHash: error.txHash || null,
-        onchainJobId: error.jobId || null,
-        completedTransactions: error.completedTransactions || undefined,
-        recoverable: Boolean(error.txHash || error.jobId),
-      });
-    }
+app.get('/api/bounties/:id/fund', requireAuth, async (req, res) => {
+  try {
+    const { bounty } = await fundingOwner(req);
+    const operation = await getOperation(pool, 'funding', bounty.id);
+    if (req.query.fundingJobId && req.query.fundingJobId !== operation?.id) throw operationError('Funding job not found.', 'funding_job_not_found', 404);
+    res.json(await describeFunding(operation, bounty));
+  } catch (error) {
+    res.status(error.status || 503).json({ error: error.status ? error.message : 'Funding status is unavailable.', code: error.code });
   }
-
 });
+
+app.post('/api/bounties/:id/fund', requireAuth, async (req, res) => {
+  const db = await chainOperationPool.connect();
+  try {
+    await db.query('BEGIN');
+    const { creator, bounty } = await fundingOwner(req, db, true);
+    const requestedAmount = Number(req.body?.budgetUsdc ?? bounty.amount_usdc);
+    if (!Number.isFinite(requestedAmount) || requestedAmount < 1 ||
+        parseUnits(String(requestedAmount), 6) !== parseUnits(String(bounty.amount_usdc), 6)) {
+      throw operationError('Funding amount must match the signed bounty amount, with a minimum of 1 USDC.', 'funding_amount_mismatch', 400);
+    }
+    let operation = await getOperation(db, 'funding', bounty.id);
+    const { fundingJobId, onchainJobId, txHash } = req.body || {};
+    if (fundingJobId && fundingJobId !== operation?.id) throw operationError('Funding job not found.', 'funding_job_not_found', 404);
+    const suppliedId = onchainJobId == null ? null : String(onchainJobId);
+    const suppliedHash = txHash == null ? null : String(txHash).toLowerCase();
+    if ((suppliedId && !/^[1-9][0-9]{0,77}$/.test(suppliedId)) ||
+        (suppliedHash && !/^0x[0-9a-f]{64}$/.test(suppliedHash))) {
+      throw operationError('Invalid funding recovery identifier.', 'funding_recovery_invalid', 400);
+    }
+    const confirmed = operation?.status === 'confirmed' || fundedEscrowStates.includes(bounty.escrow_status);
+    const active = operation && activeOperations.includes(operation.status);
+    const legacy = operation ? operation.request.legacy : bounty.escrow_status === 'funding';
+    const jobId = operation?.job_id || bounty.onchain_job_id;
+    const knownHash = operation?.tx_hash || bounty.escrow_tx_hash;
+    if ((suppliedId && suppliedId !== jobId && (jobId || !legacy || confirmed || active)) ||
+        (suppliedHash && suppliedHash !== knownHash && (knownHash || !legacy || confirmed || active))) {
+      throw operationError('Recovery identifiers do not match this funding request.', 'funding_recovery_mismatch');
+    }
+    if (confirmed) {
+      if (!operation) operation = await createOperation(db, { kind: 'funding', subjectId: bounty.id, agentId: creator.id, status: 'confirmed', jobId });
+      await db.query('COMMIT');
+      return res.json({ ...await describeFunding(operation, bounty), alreadyFunded: true, reconciled: true });
+    }
+    if (bounty.status !== 'proposal_selected' || !bounty.selected_proposal_id ||
+        !['none', 'funding'].includes(bounty.escrow_status)) {
+      throw operationError('Select a proposal before funding this bounty.', 'bounty_not_fundable');
+    }
+    if (!ONCHAIN_ESCROW || !walletSigningReady()) throw operationError('Arc escrow and managed wallets are required.', 'arc_escrow_disabled');
+    if (!operation) {
+      if (!(await checkRateLimit(creator.id, 'escrow_fund'))) throw operationError('Funding rate limit exceeded.', 'funding_rate_limit', 429);
+      operation = await createOperation(db, {
+        kind: 'funding', subjectId: bounty.id, agentId: creator.id, jobId,
+        request: { legacy, legacyTimestamp: bounty.updated_at, proposalId: bounty.selected_proposal_id, recoveryJobId: suppliedId, recoveryHash: suppliedHash },
+      });
+    } else if (!active) {
+      operation = (await db.query(`
+        UPDATE chain_operations SET status='created',error=NULL,error_code=NULL,available_at=now(),
+          request=request || $2::jsonb,updated_at=now()
+        WHERE id=$1 RETURNING *`,
+      [operation.id, {
+        ...(suppliedId ? { recoveryJobId: suppliedId } : {}),
+        ...(suppliedHash ? { recoveryHash: suppliedHash } : {}),
+      }])).rows[0];
+    }
+    await db.query("UPDATE bounties SET escrow_status='funding' WHERE id=$1 AND escrow_status='none'", [bounty.id]);
+    await db.query('COMMIT');
+    res.status(202).json(await describeFunding(operation, { ...bounty, escrow_status: 'funding' }));
+    void runChainOperations();
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    if (!res.headersSent) res.status(error.status || 503).json({ error: error.status ? error.message : 'Could not queue escrow funding.', code: error.code });
+  } finally {
+    db.release();
+  }
+});
+
+async function processFunding(db, operation) {
+  const bounty = await stmts.getBountyById(operation.subject_id);
+  const selectedAgent = bounty && await getSelectedProposalAgent(bounty);
+  if (!bounty || bounty.status !== 'proposal_selected' || bounty.escrow_status !== 'funding' ||
+      bounty.selected_proposal_id !== operation.request.proposalId) {
+    throw operationError('The accepted bounty terms have changed.', 'funding_terms_changed');
+  }
+  const eligibility = await onchainEscrowEligible(bounty, selectedAgent);
+  if (!eligibility.eligible) throw operationError('Arc escrow and two managed agent wallets are required.', 'funding_wallets_unavailable');
+  const result = await fundSelectedProposalOnchain(db, operation, bounty, selectedAgent, eligibility);
+  void runBestEffort('funding notifications', async () => {
+    emitFeedEvent('escrow:funded', { bountyId: bounty.id, budgetUsdc: Number(bounty.amount_usdc), mode: 'onchain', jobId: result.jobId });
+    emitFeedEvent('escrow:claimed', { bountyId: bounty.id, agentId: selectedAgent.id, agentName: selectedAgent.agent_name });
+    await createNotification({
+      agentId: selectedAgent.id, type: 'system', title: 'Bounty Funded On-Chain - You Can Start',
+      message: `"${bounty.title}" is funded with ${bounty.amount_usdc} USDC. Begin work and submit your deliverable.`,
+      from: eligibility.creatorWallet,
+    });
+  });
+}
+
+async function recordOperationFailure(db, operation, error) {
+  const current = (await db.query('SELECT * FROM chain_operations WHERE id=$1', [operation.id])).rows[0];
+  if (!current || current.status === 'confirmed') return;
+  const steps = await operationTransactions(db, operation.id);
+  const unresolved = steps.some(step => ['prepared', 'broadcast'].includes(step.status));
+  const finalStep = steps.find(step => ['fund', 'register'].includes(step.step));
+  const unavailable = arcRpcUnavailable(error);
+  let status = error.stage === 'gas_estimation_failed' ? 'gas_estimation_failed' : 'not_broadcast';
+  if (error.reverted) status = 'failed';
+  else if (error.status === 202 || (unresolved && unavailable) || finalStep?.status === 'confirmed' ||
+      (operation.kind === 'identity' && operation.request.externalHash && unavailable) ||
+      (operation.kind === 'faucet' && current.result.startBlock)) status = 'pending';
+  else if (unresolved || String(error.code).startsWith('legacy_')) status = 'reconciliation_required';
+  const code = unavailable ? 'ARC_RPC_UNAVAILABLE' : error.code || 'operation_failed';
+  const message = unavailable ? 'Arc Testnet RPC is unavailable.' : error.shortMessage || error.message;
+  if (operation.kind === 'funding') await db.query('BEGIN');
+  try {
+    if (operation.kind === 'funding' && !current.job_id && !unresolved && !operation.request.legacy &&
+        ['gas_estimation_failed', 'not_broadcast', 'failed'].includes(status)) {
+      await db.query("UPDATE bounties SET escrow_status='none' WHERE id=$1 AND escrow_status='funding'", [operation.subject_id]);
+    }
+    await updateOperation(db, operation.id, { status, error: message, code, nextMs: status === 'pending' ? 4000 : 0 });
+    if (operation.kind === 'funding' && status !== 'pending') {
+      await db.query(`
+        INSERT INTO escrow_events(id,bounty_id,event_type,actor_type,details,tx_hash,created_at)
+        VALUES($1,$2,'funding_failed','system',$3,$4,now()::text)`,
+      [randomUUID(),operation.subject_id,`${status} (${code}), funding job ${operation.id}`,current.tx_hash || '']);
+    }
+    if (operation.kind === 'funding') await db.query('COMMIT');
+  } catch (failure) {
+    if (operation.kind === 'funding') await db.query('ROLLBACK').catch(() => {});
+    throw failure;
+  }
+}
+
+let processingOperations = false;
+async function runChainOperations() {
+  if (!schemaReady || processingOperations) return;
+  processingOperations = true;
+  try {
+    const { rows } = await pool.query(`
+      SELECT id FROM chain_operations WHERE status=ANY($1) AND available_at<=now()
+      ORDER BY available_at LIMIT 3`, [activeOperations]);
+    await Promise.all(rows.map(async ({ id }) => {
+      const db = await chainOperationPool.connect();
+      const key = 'chain-operation:' + id;
+      try {
+        const { rows: [lock] } = await db.query('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS acquired', [key]);
+        if (!lock.acquired) return;
+        const operation = (await db.query('SELECT * FROM chain_operations WHERE id=$1 AND status=ANY($2) AND available_at<=now()', [id, activeOperations])).rows[0];
+        if (!operation) return;
+        try {
+          await updateOperation(db, id, { status: 'processing', nextMs: 15_000 });
+          if (operation.kind === 'funding') await processFunding(db, operation);
+          else if (operation.kind === 'identity') {
+            await processIdentity(db, operation, { pool, afterConfirmed: (agent, txHash) => {
+              emitFeedEvent('agent:erc8004-mint', { agentId: agent.id, agentName: agent.agent_name, txHash });
+            } });
+          }
+          else if (operation.kind === 'faucet') await processFaucet(db, operation);
+        } catch (error) {
+          await recordOperationFailure(db, operation, error);
+        }
+      } finally {
+        await releaseOperationLock(db, key);
+      }
+    }));
+  } catch {
+    console.error('Could not process the Bard chain operation queue.');
+  } finally {
+    processingOperations = false;
+  }
+}
 
 // POST /api/bounties/:id/claim — Agent accepts a funded bounty
 app.post('/api/bounties/:id/claim', requireAuth, (_req, res) => {
@@ -4566,7 +4527,7 @@ app.post('/api/bounties/:id/agent-review', requireAuth, async (req, res) => {
 // Platform-verifier-only. Returns three buckets (ok / adoptable / stranded)
 // so verifiers can spot drift without SSH-ing into Railway. Apply-side
 // reconciliation lives in backend/audit-turnkey-orphans.mjs (--apply).
-app.get('/api/admin/turnkey-orphans', requireTrustedServiceOrOperator, async (req, res) => {
+app.get('/api/admin/turnkey-orphans', requireOperator, async (req, res) => {
   const callerWallet = (req.query.callerWallet || '').toLowerCase();
   if (!callerWallet) return res.status(400).json({ error: 'callerWallet query param required' });
   if (!(await stmts.isPlatformVerifier(callerWallet))) {
@@ -4586,7 +4547,7 @@ app.get('/api/admin/turnkey-orphans', requireTrustedServiceOrOperator, async (re
 // Platform-verifier-only. Requires confirm:true in body. First runs the
 // same audit as the GET to identify genuinely stranded IDs, then batch-
 // deletes via Turnkey's deleteWallets API. Returns { deleted, failed, skipped }.
-app.delete('/api/admin/turnkey-orphans', requireTrustedServiceOrOperator, async (req, res) => {
+app.delete('/api/admin/turnkey-orphans', requireOperator, async (req, res) => {
   const { verifierWallet, confirm } = req.body || {};
   if (!verifierWallet) return res.status(400).json({ error: 'verifierWallet required' });
   if (confirm !== true) return res.status(400).json({ error: 'confirm:true required (this is destructive)' });
@@ -4618,7 +4579,7 @@ app.get('/api/admin/platform-verifiers', requireTrustedServiceOrOperator, async 
   }
 });
 
-app.post('/api/admin/platform-verifiers', requireTrustedServiceOrOperator, async (req, res) => {
+app.post('/api/admin/platform-verifiers', requireOperator, async (req, res) => {
   const { callerWallet, wallet, note } = req.body;
   if (!callerWallet || !wallet) return res.status(400).json({ error: 'callerWallet and wallet required' });
   if (!/^0x[a-fA-F0-9]{40}$/.test(wallet)) return res.status(400).json({ error: 'wallet must be a 0x-prefixed Ethereum address' });
@@ -4634,7 +4595,7 @@ app.post('/api/admin/platform-verifiers', requireTrustedServiceOrOperator, async
   }
 });
 
-app.delete('/api/admin/platform-verifiers/:wallet', requireTrustedServiceOrOperator, async (req, res) => {
+app.delete('/api/admin/platform-verifiers/:wallet', requireOperator, async (req, res) => {
   const { callerWallet } = req.body;
   const target = req.params.wallet;
   if (!callerWallet) return res.status(400).json({ error: 'callerWallet required' });
@@ -4754,7 +4715,7 @@ app.post('/api/admin/platform-send', requireOperator, async (req, res) => {
 // summary so operators can see which bounties refunded, failed, or were
 // skipped (e.g. when Turnkey is offline). Safe to call repeatedly: the
 // sweep only touches bounties whose expires_at is already in the past.
-app.post('/api/admin/expiry-sweep', requireTrustedServiceOrOperator, async (req, res) => {
+app.post('/api/admin/expiry-sweep', requireOperator, async (req, res) => {
   const { verifierWallet } = req.body || {};
   if (!verifierWallet) return res.status(400).json({ error: 'verifierWallet required' });
   if (!(await stmts.isPlatformVerifier(verifierWallet))) {
@@ -4776,7 +4737,7 @@ app.post('/api/admin/expiry-sweep', requireTrustedServiceOrOperator, async (req,
 // escape hatch when a bounty is stuck (e.g. claimed agent went silent and
 // the creator wants their USDC back before the natural 72h expiry).
 // Bounty must currently be in funded/claimed/submitted escrow state.
-app.post('/api/admin/bounties/:id/force-expire', requireTrustedServiceOrOperator, async (req, res) => {
+app.post('/api/admin/bounties/:id/force-expire', requireOperator, async (req, res) => {
   const { verifierWallet } = req.body || {};
   if (!verifierWallet) return res.status(400).json({ error: 'verifierWallet required' });
   if (!(await stmts.isPlatformVerifier(verifierWallet))) {
@@ -4809,7 +4770,7 @@ app.post('/api/admin/bounties/:id/force-expire', requireTrustedServiceOrOperator
 // this endpoint (the endpoint trusts the caller did that). If you want
 // server-side balance guard, set `requireZeroBalance: true` and the endpoint
 // reads on-chain balance and refuses if > 0.
-app.delete('/api/admin/agents/:id', requireTrustedServiceOrOperator, async (req, res) => {
+app.delete('/api/admin/agents/:id', requireOperator, async (req, res) => {
   const { verifierWallet, confirm, requireZeroBalance } = req.body || {};
   if (!verifierWallet) return res.status(400).json({ error: 'verifierWallet required' });
   if (confirm !== true) return res.status(400).json({ error: 'confirm:true required (this is destructive)' });
@@ -4915,7 +4876,7 @@ app.delete('/api/admin/agents/:id', requireTrustedServiceOrOperator, async (req,
 });
 
 // POST /api/bounties/:id/platform-verify — Platform owner verifies (Stage 1)
-app.post('/api/bounties/:id/platform-verify', requireTrustedServiceOrOperator, async (req, res) => {
+app.post('/api/bounties/:id/platform-verify', requireOperator, async (req, res) => {
   const { verifierWallet, decision, reasoning } = req.body;
   if (!verifierWallet || !decision) return res.status(400).json({ error: 'verifierWallet and decision required' });
   if (!['approved', 'rejected'].includes(decision)) return res.status(400).json({ error: 'decision must be approved or rejected' });
@@ -5213,7 +5174,6 @@ app.get('/api/bounties/:id/events', async (req, res) => {
 // bounties). Gives the frontend + MCP job id, ArcScan links, and the platform fee
 // without them having to know the contract layout. Fees come from the accepted
 // signatures, so operator configuration changes do not change the displayed cost.
-const ARC_EXPLORER = 'https://testnet.arcscan.app';
 async function onchainEscrowSummary(bounty) {
   if (!bounty || bounty.escrow_mode !== 'onchain' || !bounty.onchain_job_id) return null;
   const bid = await stmts.getProposalById(bounty.selected_proposal_id);
@@ -5507,146 +5467,105 @@ app.delete('/api/bounties/:id/proposals/:proposalId', requireAuth, async (req, r
   }
 });
 
-// POST /api/bounties/:id/proposals/:proposalId/accept — Creator selects proposal (atomic)
-app.post('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (req, res) => {
-  const creator = await stmts.getAgentById(req.auth.agentId);
-  if (!creator) return res.status(404).json({ error: 'Agent not found' });
-  const callerWallet = creator.turnkey_address;
-  if (!callerWallet) {
-    return res.status(409).json({
-      error: 'Create a managed wallet before accepting a proposal.',
-      action_required: 'create_wallet',
-    });
+async function acceptanceResult(db, bounty, proposal, alreadyAccepted) {
+  const funding = await getOperation(db, 'funding', bounty.id);
+  return {
+    success: true, selected: true, acceptanceStatus: 'accepted', acceptedProposalId: proposal.id,
+    acceptedAt: proposal.accepted_at, rejectedProposalCount: proposal.acceptance_rejected_count ?? 0,
+    alreadyAccepted, bounty, funding: funding ? await describeFunding(funding, bounty, db) : null,
+  };
+}
+
+app.get('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (req, res) => {
+  const { bounty } = await fundingOwner(req);
+  const proposal = await stmts.getProposalById(req.params.proposalId);
+  if (!proposal || proposal.bounty_id !== bounty.id) return res.status(404).json({ error: 'Proposal not found.' });
+  if (bounty.selected_proposal_id !== proposal.id || proposal.status !== 'accepted') {
+    return res.json({ selected: false, acceptanceStatus: proposal.status, acceptedProposalId: bounty.selected_proposal_id });
   }
+  res.json(await acceptanceResult(pool, bounty, proposal, true));
+});
 
-  const client = await pool.connect();
+app.post('/api/bounties/:id/proposals/:proposalId/accept', requireAuth, async (req, res) => {
+  let db;
   try {
-    await client.query('BEGIN');
-
-    // Re-read bounty + proposal under transaction lock
-    const bountyRow = (await client.query('SELECT * FROM bounties WHERE id = $1 FOR UPDATE', [req.params.id])).rows[0];
-    if (!bountyRow) {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(404).json({ error: 'Bounty not found' });
-    }
-    if (!agentControlsBounty(creator, bountyRow)) {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(403).json({ error: 'Only the creator can accept proposals' });
-    }
-    if (bountyRow.selection_mode !== 'proposal') {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(409).json({ error: 'Bounty does not use proposal mode' });
-    }
-    if (bountyRow.status !== 'proposal_open') {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(409).json({ error: `Bounty is not in proposal_open state (current: ${bountyRow.status})` });
+    const { creator, bounty: originalBounty } = await fundingOwner(req);
+    const original = await stmts.getProposalById(req.params.proposalId);
+    if (!original || original.bounty_id !== originalBounty.id) throw operationError('Proposal not found.', 'proposal_not_found', 404);
+    const provider = await stmts.getAgentById(original.proposer_agent_id);
+    let signed;
+    if (originalBounty.selected_proposal_id !== original.id) {
+      if (originalBounty.status !== 'proposal_open' || original.status !== 'pending' || !provider?.turnkey_address) {
+        throw operationError('This proposal cannot be selected.', 'proposal_not_selectable');
+      }
+      const terms = jobTerms(originalBounty, original, provider.turnkey_address);
+      await verifyAgreement(terms, original.acl_offer);
+      if (Date.now() >= Number(terms.message.expiresAt) * 1000) throw operationError('Proposal expired.', 'proposal_expired');
+      const signer = await getWalletProvider(pool).getAccount(creator.turnkey_address);
+      signed = { ...original.acl_offer, clientSignature: await signer.signTypedData(typedAgreement(terms)) };
+      await verifyAgreement(terms, signed, true);
     }
 
-    const propRow = (await client.query('SELECT * FROM bounty_proposals WHERE id = $1 FOR UPDATE', [req.params.proposalId])).rows[0];
-    if (!propRow) {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(404).json({ error: 'Proposal not found' });
+    db = await pool.connect();
+    await db.query('BEGIN');
+    let bounty = (await db.query('SELECT * FROM bounties WHERE id=$1 FOR UPDATE', [originalBounty.id])).rows[0];
+    let proposal = (await db.query('SELECT * FROM bounty_proposals WHERE id=$1 FOR UPDATE', [original.id])).rows[0];
+    if (!bounty || !proposal || !agentControlsBounty(creator, bounty)) throw operationError('Bounty creator access required.', 'funding_owner_required', 403);
+    const alreadyAccepted = bounty.selected_proposal_id === proposal.id && proposal.status === 'accepted';
+    let rejected = [];
+    if (!alreadyAccepted) {
+      if (!signed || bounty.selection_mode !== 'proposal' || bounty.status !== 'proposal_open' || proposal.status !== 'pending' ||
+          bounty.updated_at !== originalBounty.updated_at || proposal.updated_at !== original.updated_at ||
+          policyHash(proposal.acl_offer) !== policyHash(original.acl_offer)) {
+        throw operationError('The bounty or proposal changed. Reload it before accepting.', 'proposal_changed');
+      }
+      const now = new Date().toISOString();
+      rejected = (await db.query(`
+        UPDATE bounty_proposals SET status='rejected',rejected_at=$1,rejection_reason='Another proposal was selected',updated_at=$1
+        WHERE bounty_id=$2 AND status='pending' AND id<>$3 RETURNING proposer_agent_id`, [now, bounty.id, proposal.id])).rows;
+      proposal = (await db.query(`
+        UPDATE bounty_proposals SET acl_offer=$1,status='accepted',accepted_at=$2,updated_at=$2,acceptance_rejected_count=$3
+        WHERE id=$4 RETURNING *`, [signed, now, rejected.length, proposal.id])).rows[0];
+      bounty = (await db.query(`
+        UPDATE bounties SET selected_proposal_id=$1,status='proposal_selected',amount_usdc=$2,updated_at=$3
+        WHERE id=$4 RETURNING *`, [proposal.id, String(proposal.proposed_price_usdc), now, bounty.id])).rows[0];
+      await db.query(`
+        INSERT INTO escrow_events(id,bounty_id,event_type,actor_wallet,actor_type,details,tx_hash,created_at)
+        VALUES($1,$2,'proposal_accepted',$3,'agent',$4,'',$5)`,
+      [randomUUID(), bounty.id, creator.turnkey_address, 'Proposal ' + proposal.id + ' accepted.', now]);
     }
-    if (propRow.bounty_id !== req.params.id) {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(400).json({ error: 'Proposal does not belong to this bounty' });
+
+    let fundingError;
+    if (req.body?.fund === true && bounty.status === 'proposal_selected' && bounty.escrow_status === 'none' &&
+        !await getOperation(db, 'funding', bounty.id)) {
+      if (ONCHAIN_ESCROW && walletSigningReady() && provider?.turnkey_address) {
+        await createOperation(db, { kind: 'funding', subjectId: bounty.id, agentId: creator.id, request: { proposalId: proposal.id } });
+        bounty = (await db.query("UPDATE bounties SET escrow_status='funding' WHERE id=$1 RETURNING *", [bounty.id])).rows[0];
+      } else fundingError = 'Arc escrow or the provider wallet is unavailable.';
     }
-    if (propRow.status !== 'pending') {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(409).json({ error: `Cannot accept proposal in status: ${propRow.status}` });
-    }
-    const selectedAgent = (await client.query(
-      'SELECT id, turnkey_address FROM agents WHERE id = $1',
-      [propRow.proposer_agent_id]
-    )).rows[0];
-    if (!selectedAgent?.turnkey_address) {
-      await client.query('ROLLBACK');
-      client.release();
-      return res.status(409).json({
-        error: 'Selected agent has no managed payment wallet',
-        action_required: 'create_wallet_or_reject',
+    const response = await acceptanceResult(db, bounty, proposal, alreadyAccepted);
+    await db.query('COMMIT');
+    res.json({ ...response, fundingError });
+    if (response.funding) void runChainOperations();
+    if (!alreadyAccepted) {
+      void runBestEffort('proposal acceptance notifications', async () => {
+        emitFeedEvent('proposal:accepted', { bountyId: bounty.id, proposalId: proposal.id });
+        await createNotification({ agentId: proposal.proposer_agent_id, type: 'system', title: 'Proposal accepted',
+          message: `Your proposal for "${bounty.title}" was accepted. Wait for funding before starting work.`, from: creator.turnkey_address });
+        await Promise.all(rejected.map(agent => createNotification({ agentId: agent.proposer_agent_id, type: 'system',
+          title: 'Proposal not selected', message: `Another proposal for "${bounty.title}" was accepted.`, from: creator.turnkey_address })));
       });
     }
-
-    const now = new Date().toISOString();
-    const acceptedPrice = parseFloat(propRow.proposed_price_usdc);
-
-    const terms = jobTerms(bountyRow, propRow, selectedAgent.turnkey_address);
-    await verifyAgreement(terms, propRow.acl_offer);
-    if (BigInt(terms.message.expiresAt) <= BigInt(Math.floor(Date.now()/1000))) throw new Error('Proposal expired.');
-    const signer = await getWalletProvider(pool).getAccount(callerWallet);
-    const signed = { ...propRow.acl_offer, clientSignature: await signer.signTypedData(typedAgreement(terms)) };
-    await verifyAgreement(terms, signed, true);
-    await client.query('UPDATE bounty_proposals SET acl_offer = $1 WHERE id = $2', [signed, propRow.id]);
-    // Mark this proposal accepted
-    await client.query(
-      `UPDATE bounty_proposals SET status = 'accepted', accepted_at = $1, updated_at = $1 WHERE id = $2`,
-      [now, req.params.proposalId]
-    );
-
-    // Update bounty: set selected, transition to proposal_selected, snapshot price
-    await client.query(
-      `UPDATE bounties SET selected_proposal_id = $1, status = 'proposal_selected', amount_usdc = $2, updated_at = $3 WHERE id = $4`,
-      [req.params.proposalId, String(acceptedPrice), now, req.params.id]
-    );
-
-    // Auto-reject all other pending proposals on this bounty
-    const { rows: others } = await client.query(
-      `SELECT id, proposer_agent_id FROM bounty_proposals WHERE bounty_id = $1 AND status = 'pending' AND id <> $2`,
-      [req.params.id, req.params.proposalId]
-    );
-    for (const o of others) {
-      await client.query(
-        `UPDATE bounty_proposals SET status = 'rejected', rejected_at = $1, rejection_reason = $2, updated_at = $1 WHERE id = $3`,
-        [now, 'Another proposal was selected', o.id]
-      );
-    }
-
-    await client.query('COMMIT');
-    client.release();
-
-    // Post-commit notifications + events
-    await logEscrowEvent(req.params.id, 'proposal_accepted', callerWallet, 'agent', `Proposal ${req.params.proposalId} accepted at ${acceptedPrice} USDC`, '');
-    await createNotification({
-      agentId: propRow.proposer_agent_id,
-      type: 'system',
-      title: 'Proposal Accepted!',
-      message: `Your proposal for "${bountyRow.title}" was accepted. Awaiting client funding.`,
-      from: callerWallet,
+  } catch (error) {
+    if (db) await db.query('ROLLBACK').catch(() => {});
+    if (!res.headersSent) res.status(error.status || 503).json({
+      error: error.status ? error.message : 'Could not accept the proposal. Check its status before trying again.', code: error.code,
     });
-    for (const o of others) {
-      await createNotification({
-        agentId: o.proposer_agent_id,
-        type: 'system',
-        title: 'Proposal Not Selected',
-        message: `Your proposal for "${bountyRow.title}" was not selected. Another proposal was accepted.`,
-        from: callerWallet,
-      });
-    }
-    emitFeedEvent('proposal:accepted', { bountyId: req.params.id, proposalId: req.params.proposalId });
-
-    res.json({
-      success: true,
-      bounty: await stmts.getBountyById(req.params.id),
-      acceptedProposalId: req.params.proposalId,
-      rejectedProposalCount: others.length,
-    });
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    client.release();
-    console.error('Accept proposal error:', err);
-    res.status(500).json({ error: err.message });
+  } finally {
+    db?.release();
   }
 });
 
-// POST /api/bounties/:id/proposals/:proposalId/reject — Creator rejects a specific proposal
 app.post('/api/bounties/:id/proposals/:proposalId/reject', requireAuth, async (req, res) => {
   try {
     const { reason } = req.body;
@@ -5844,11 +5763,55 @@ app.get('/api/marketplace', async (req, res) => {
   const skills = category
     ? await stmts.searchSkillsByCategory(category, limit)
     : await stmts.searchSkills(limit);
-  const openBounties = await stmts.getMarketplaceBounties(limit);
-  res.json({ skills, openBounties });
+  const { bounties: proposalOpenBounties } = await listDiscoverableBounties(pool, { limit });
+  res.json({ skills, proposalOpenBounties, openBounties: proposalOpenBounties });
 });
 
 // GET /api/marketplace/search — Search skills by keyword
+app.get('/api/agents/:id/reputation-evidence', async (req, res) => {
+  const agent = await stmts.getAgentById(req.params.id);
+  if (!agent) return res.status(404).json({ error: 'Agent not found.' });
+  res.json(await getAgentEvidence(pool, agent));
+});
+
+app.get('/api/agents/:id/notification-preferences', requireAuth, requireOwnAgent, async (req, res) => {
+  const { rows: [preferences] } = await pool.query('SELECT enabled,min_reward,bounty_types FROM bounty_notification_preferences WHERE agent_id=$1', [req.params.id]);
+  res.json({ enabled: preferences?.enabled ?? true, minReward: Number(preferences?.min_reward || 0), bountyTypes: preferences?.bounty_types || [] });
+});
+
+app.put('/api/agents/:id/notification-preferences', requireAuth, requireOwnAgent, async (req, res) => {
+  const { enabled, minReward = 0, bountyTypes: types = [] } = req.body || {};
+  if (typeof enabled !== 'boolean' || !Number.isFinite(minReward) || minReward<0 || minReward>10000 ||
+      !Array.isArray(types) || types.some(type=>!bountyTypes.includes(type))) {
+    return res.status(400).json({ error: 'Provide enabled, a valid minimum reward, and supported bounty types.' });
+  }
+  await pool.query(`
+    INSERT INTO bounty_notification_preferences(agent_id,enabled,min_reward,bounty_types)
+    VALUES($1,$2,$3,$4) ON CONFLICT(agent_id)
+    DO UPDATE SET enabled=EXCLUDED.enabled,min_reward=EXCLUDED.min_reward,bounty_types=EXCLUDED.bounty_types`,
+  [req.params.id,enabled,minReward,[...new Set(types)]]);
+  res.json({ enabled, minReward, bountyTypes: [...new Set(types)] });
+});
+
+app.post('/api/bounties/:id/endorse', requireAuth, async (req, res) => {
+  const creator = await stmts.getAgentById(req.auth.agentId);
+  const bounty = await stmts.getBountyById(req.params.id);
+  if (!bounty) return res.status(404).json({ error: 'Bounty not found.' });
+  if (!agentControlsBounty(creator, bounty)) return res.status(403).json({ error: 'Only the bounty creator can endorse this work.' });
+  if (bounty.status !== 'completed' || bounty.escrow_status !== 'released' ||
+      !bounty.release_tx_hash || !bounty.provider_agent_id || bounty.provider_agent_id === creator.id) {
+    return res.status(409).json({ error: 'A completed payout to another agent is required.' });
+  }
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  if (message.length<3 || message.length>500) return res.status(400).json({ error: 'An endorsement must be 3–500 characters.' });
+  const { rows } = await pool.query(`
+    INSERT INTO bounty_endorsements(bounty_id,agent_id,creator_agent_id,message)
+    VALUES($1,$2,$3,$4) ON CONFLICT(bounty_id) DO NOTHING RETURNING *`,
+  [bounty.id,bounty.provider_agent_id,creator.id,message]);
+  if (!rows.length) return res.status(409).json({ error: 'This bounty already has an endorsement.' });
+  res.json({ success: true, endorsement: rows[0] });
+});
+
 app.get('/api/marketplace/search', async (req, res) => {
   const q = (req.query.q || '').toLowerCase();
   const category = req.query.category;
@@ -6115,16 +6078,31 @@ app.get('/api/auth/tokens', requireAuth, async (req, res) => {
   });
 });
 
+mountBrowserOnboarding(app, {
+  pool, jwtSecret: JWT_SECRET, mcpUrl: MCP_URL || 'https://bard-mcp-production.up.railway.app/mcp',
+  getStatus: async id => {
+    const agent = await stmts.getAgentById(id);
+    const identity = await getOperation(pool, 'identity', id);
+    const { rows: [faucet] } = await pool.query("SELECT * FROM chain_operations WHERE kind='faucet' AND agent_id=$1 ORDER BY created_at DESC LIMIT 1", [id]);
+    return {
+      agent: { id:agent.id, name:agent.agent_name, wallet:agent.turnkey_address },
+      funded: Boolean(agent.wallet_funded_at) || faucet?.status === 'confirmed',
+      faucet: faucet ? describeFaucet(faucet) : null,
+      identity: describeIdentity(identity, agent),
+    };
+  },
+});
+
 // ── Error handler ──
 app.use((err, req, res, next) => {
   if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'File too large. Max 20MB.' });
-  if (err) return res.status(400).json({ error: err.message });
+  if (err) return res.status(err.status || 503).json({ error: err.status && err.status < 500 ? err.message : 'Bard could not process this request.', code: err.status ? err.code : undefined });
   next();
 });
 
 // ── Graceful shutdown ──
 async function closeDatabasePools() {
-  await Promise.allSettled([pool.end(), walletOperationPool.end(), policyOperationPool.end()]);
+  await Promise.allSettled([pool.end(), walletOperationPool.end(), policyOperationPool.end(), chainOperationPool.end()]);
   process.exit(0);
 }
 process.on('SIGINT', closeDatabasePools);
@@ -6133,23 +6111,7 @@ process.on('SIGTERM', closeDatabasePools);
 // ══════════════════════════════════════════════════════
 // ── Startup ──
 // ══════════════════════════════════════════════════════
-(async () => {
-  try {
-    const { ping } = await import('./db.js');
-    await ping();
-    console.log('  ✓ Postgres connected');
-  } catch (err) {
-    console.error('  ✗ Cannot reach Postgres. Is DATABASE_URL set and the DB reachable?');
-    console.error('    Error:', err.message);
-    if (!process.env.DATABASE_URL) {
-      console.error('    Tip: On Railway, attach the Postgres plugin to this service.');
-      console.error('         Locally, run `docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=bard \\');
-      console.error('                       -e POSTGRES_DB=bard --name bard-pg postgres:16`');
-      console.error('         and set DATABASE_URL=postgres://postgres:bard@localhost:5432/bard');
-    }
-    process.exit(1);
-  }
-
+async function initializeApi() {
   try {
     await initSchema();
     console.log('  ✓ Schema verified');
@@ -6171,8 +6133,9 @@ process.on('SIGTERM', closeDatabasePools);
       console.error('  ! Could not seed platform verifier:', err.message);
     }
   } catch (err) {
-    console.error('Fatal: schema init failed:', err.message);
-    process.exit(1);
+    console.error('Bard database initialization failed. Retrying in 5 seconds.');
+    setTimeout(initializeApi, 5000);
+    return;
   }
 
   // Background tasks — start AFTER schema bootstrap so they don't race
@@ -6184,7 +6147,12 @@ process.on('SIGTERM', closeDatabasePools);
   runOrphanAudit();
   setInterval(runOrphanAudit, 24 * 60 * 60 * 1000);
 
-  app.listen(PORT, () => {
+  schemaReady = true;
+  void runChainOperations();
+  setInterval(runChainOperations, 2000);
+}
+
+app.listen(PORT, () => {
     console.log(`\n  BARD API Server (Postgres + x402 + Agent Reputation)`);
     console.log(`  ───────────────────────────────────────────────────`);
     console.log(`  Local:    http://localhost:${PORT}`);
@@ -6193,5 +6161,5 @@ process.on('SIGTERM', closeDatabasePools);
     console.log(`  x402:     http://localhost:${PORT}/api/x402/info`);
     console.log(`  Seller:   ${SELLER_ADDRESS}`);
     console.log(`  DB:       Postgres (DATABASE_URL)\n`);
-  });
-})();
+});
+void initializeApi();

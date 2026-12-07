@@ -23,7 +23,7 @@ import {
   http,
 } from 'viem';
 
-const ARC_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
+const ARC_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 const DEFAULT_DESTINATION = '0x40363e3Dd3cA46c87bf79cf28DFeDD9ed3092E3f';
 const DESTINATION = getAddress(process.env.SWEEP_DESTINATION || DEFAULT_DESTINATION);

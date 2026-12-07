@@ -14,9 +14,9 @@
 import 'dotenv/config';
 import { createPublicClient, http } from 'viem';
 
-const API = (process.env.BARD_API || 'https://bard-production-e88b.up.railway.app').replace(/\/$/, '');
-const MCP = (process.env.BARD_MCP_URL || 'https://mcp-production-8d2e.up.railway.app').replace(/\/$/, '');
-const ARC_RPC = 'https://rpc.testnet.arc.network';
+const API = (process.env.BARD_API || 'https://bard-api-production.up.railway.app').replace(/\/$/, '');
+const MCP = (process.env.BARD_MCP_URL || 'https://bard-mcp-production.up.railway.app').replace(/\/$/, '');
+const ARC_RPC = 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 const ARC_CHAIN_ID = 5042002;
 const SEND_AMOUNT = 2.5;

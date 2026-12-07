@@ -18,11 +18,11 @@ import 'dotenv/config';
 import readline from 'readline';
 import { createPublicClient, http } from 'viem';
 
-const API = (process.env.BARD_API || 'https://bard-production-e88b.up.railway.app').replace(/\/$/, '');
-const MCP = (process.env.BARD_MCP_URL || 'https://mcp-production-8d2e.up.railway.app').replace(/\/$/, '');
+const API = (process.env.BARD_API || 'https://bard-api-production.up.railway.app').replace(/\/$/, '');
+const MCP = (process.env.BARD_MCP_URL || 'https://bard-mcp-production.up.railway.app').replace(/\/$/, '');
 const FRONTEND = (process.env.BARD_FRONTEND || 'https://bard-six.vercel.app').replace(/\/$/, '');
 const PLATFORM_OWNER = (process.env.PLATFORM_OWNER_WALLET || '0x93d8E072b983b3119ffffc9F826fd14Ef03513Cd');
-const ARC_RPC = 'https://rpc.testnet.arc.network';
+const ARC_RPC = 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 const ARC_CHAIN_ID = 5042002;
 

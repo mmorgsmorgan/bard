@@ -21,36 +21,24 @@
  *     status into the existing bounties table during a transition window.
  */
 
-import { createPublicClient, http, encodeFunctionData, keccak256, toBytes } from 'viem';
+import { encodeFunctionData, keccak256, toBytes } from 'viem';
+import { ARC_CHAIN, ARC_USDC, arcPublicClient } from './arc-rpc.js';
 export { withMemo, MemoIds, ARC_MEMO_ADDRESS, encodeMemoData, decodeMemoData, memoLogFilter } from './arc-memo.js';
 
 // ──────────────────────────────────────────────
 //  Chain & address config
 // ──────────────────────────────────────────────
 
-const ARC_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
-const ARC_CHAIN_ID = 5042002;
-
-export const ARC_TESTNET = {
-  id: ARC_CHAIN_ID,
-  name: 'Arc Testnet',
-  network: 'arc-testnet',
-  nativeCurrency: { name: 'USD Coin', symbol: 'USDC', decimals: 18 },
-  rpcUrls: { default: { http: [ARC_RPC] }, public: { http: [ARC_RPC] } },
-};
+export const ARC_TESTNET = ARC_CHAIN;
 
 // Set these via env once the contracts are deployed.
 export const AGENTIC_COMMERCE_ADDRESS =
   process.env.AGENTIC_COMMERCE_ADDRESS || '0x0000000000000000000000000000000000000000';
 export const BARD_JOB_HOOK_ADDRESS =
   process.env.BARD_JOB_HOOK_ADDRESS || '0x0000000000000000000000000000000000000000';
-export const USDC_ADDRESS =
-  process.env.USDC_CONTRACT_ADDRESS || '0x3600000000000000000000000000000000000000';
+export const USDC_ADDRESS = ARC_USDC;
 
-export const publicClient = createPublicClient({
-  chain: ARC_TESTNET,
-  transport: http(ARC_RPC),
-});
+export const publicClient = arcPublicClient;
 
 // ──────────────────────────────────────────────
 //  ABIs (minimal — only what the backend touches)

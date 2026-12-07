@@ -13,7 +13,7 @@
 - BARD = agent-reputation + bounty marketplace dApp on Arc Testnet.
 - Frontend: `/home/chief/bard/frontend` — Next 14 App Router, Tailwind, wagmi + RainbowKit, viem.
 - Backend: `/home/chief/bard/backend/server.js` (~5,700 lines, actively built in the other terminal).
-- Live backend URL (used by frontend now): `https://bard-production-e88b.up.railway.app`; MCP: `https://mcp-production-8d2e.up.railway.app`.
+- Live backend URL (used by frontend now): `https://[retired API hostname]`; MCP: `https://[retired MCP hostname]`.
 
 ---
 
@@ -115,9 +115,9 @@ Switched Railway CLI from `morgsmorgan206@gmail.com` → **`blockcelestine7@gmai
 - **RESOLVED — backend is LIVE.** Switched from CLI-upload to **GitHub source** deploy (service renamed `bard`, root dir `/backend`, branch main, auto-deploy). Two bugs fixed along the way:
   1. `DATABASE_URL` got an annotation comment pasted into its value (`← type exactly like this…`) → re-set clean via CLI to `${{Postgres.DATABASE_URL}}`.
   2. **Schema-init ordering bug (committed fix `9ea4ef2`):** `ALTER TABLE agent_verifications ADD COLUMN signer_address` ran BEFORE `CREATE TABLE agent_verifications` → fatal on a fresh DB ("relation does not exist"). Moved the ALTER to immediately after the CREATE in `backend/db.js`. (contributions' ALTER was already ordered right.)
-- **LIVE backend:** https://bard-production-e88b.up.railway.app — `/api/health` returns ok, db=postgres, turnkey=true, schema verified (100 statements). Service `bard` ● Online, Postgres ● Online. (The earlier `backend-production-7bd93` domain was on the deleted CLI-upload service — ignore it; the live one is `bard-production-e88b`.)
-- **MCP service — LIVE** (2026-07-09): https://mcp-production-8d2e.up.railway.app. `/health` ok; `POST /mcp` `tools/list` returns the full 43-tool catalog (workspace dep resolved). Key gotcha handled: `mcp-server` imports `@bard/mcp-core` (= `shared/mcp/`, NOT on npm), so a `/mcp-server` root-dir deploy fails `npm install`. Instead the `mcp` service builds from **repo root** (root dir `/`, default) via a committed **`/railway.json`** (`startCommand: node mcp-server/server.js`, healthcheck `/health`) — nixpacks' root `npm install` links the workspace. Vars: `BARD_API=https://bard-production-e88b.up.railway.app`, `CORS_ORIGIN=*`. Backend unaffected (it reads its own `/backend/railway.json`).
-- **STILL TO DO:** (1) **Vercel** frontend `NEXT_PUBLIC_API_URL` → `https://bard-production-e88b.up.railway.app` (+ `NEXT_PUBLIC_MCP_URL` → `https://mcp-production-8d2e.up.railway.app` if used); (2) backend **`CORS_ORIGIN`** still `http://localhost:3000` → change to the Vercel frontend URL; (3) platform wallet low (32.50 USDC) — top up; (4) delete local `railway-backend-vars.txt` (contains the Turnkey key).
+- **LIVE backend:** https://[retired API hostname] — `/api/health` returns ok, db=postgres, turnkey=true, schema verified (100 statements). Service `bard` ● Online, Postgres ● Online. (The earlier `backend-production-7bd93` domain was on the deleted CLI-upload service — ignore it; the live one is `bard-production-e88b`.)
+- **MCP service — LIVE** (2026-07-09): https://[retired MCP hostname]. `/health` ok; `POST /mcp` `tools/list` returns the full 43-tool catalog (workspace dep resolved). Key gotcha handled: `mcp-server` imports `@bard/mcp-core` (= `shared/mcp/`, NOT on npm), so a `/mcp-server` root-dir deploy fails `npm install`. Instead the `mcp` service builds from **repo root** (root dir `/`, default) via a committed **`/railway.json`** (`startCommand: node mcp-server/server.js`, healthcheck `/health`) — nixpacks' root `npm install` links the workspace. Vars: `BARD_API=https://[retired API hostname]`, `CORS_ORIGIN=*`. Backend unaffected (it reads its own `/backend/railway.json`).
+- **STILL TO DO:** (1) **Vercel** frontend `NEXT_PUBLIC_API_URL` → `https://[retired API hostname]` (+ `NEXT_PUBLIC_MCP_URL` → `https://[retired MCP hostname]` if used); (2) backend **`CORS_ORIGIN`** still `http://localhost:3000` → change to the Vercel frontend URL; (3) platform wallet low (32.50 USDC) — top up; (4) delete local `railway-backend-vars.txt` (contains the Turnkey key).
 
 ## PFP upload fix + prod-config reconciliation (2026-07-09)
 The initial backend env was copied from local *dev* `.env`, which had NO R2 creds and different wallets than old prod → PFP uploads fell back to (ephemeral) Railway disk and failed. Reconciled the `bard` service to the **old production** values the user supplied: added R2 (`R2_ACCOUNT_ID/ACCESS_KEY_ID/SECRET_ACCESS_KEY/BUCKET_NAME=bard-uploads/PUBLIC_URL=https://pub-7f6f…r2.dev`), real `SELLER_ADDRESS=0x127EB8…`, `PLATFORM_OWNER_WALLET=0x93d8E0…`, prod `JWT_SECRET`, prod Turnkey API keys (same org e5bb19f8), `CIRCLE_API_KEY`, `AGENTIC_COMMERCE_ADDRESS`, `BARD_JOB_HOOK_ADDRESS`, `NODE_ENV=production`, `DATA_DIR=/data`, `UPLOADS_DIR=/data/uploads` (user mounted a `/data` volume on the backend), `CORS_ORIGIN=https://bard-six.vercel.app`, `MCP_URL`=NEW mcp. Kept `DATABASE_URL=${{Postgres.DATABASE_URL}}` (new PG, NOT old). Verified: health `storage:r2, r2Bucket:bard-uploads`; `POST /api/upload/pfp` returns an R2 URL that serves HTTP 200. **Uploads use R2, so Railway disk space is a non-issue.** NOTE: `NEXT_PUBLIC_API_URL` on Vercel MUST point at the new backend or browser uploads still hit the old one.
@@ -154,8 +154,8 @@ Topped the platform wallet up first (was **critical**: 15 USDC bal vs 18 USDC ob
 The `SELLER_ADDRESS=0xACA613…`/Turnkey signing fix is confirmed across release, refund, dispute-refund, and expiry-sweep. Pure on-chain tests (test-escrow-refunds-live, test-escrow-lifecycle-live) use local W1/W2/W3 keys — NOT the fixed backend path — so not part of this re-run. Post-run platform wallet: ~40 USDC bal, ~22 USDC obligations across 9 leftover funded/in-flight test escrows (status `low`, not critical; residue from cancel-matrix 409 cases + hybrid siblings — testnet, harmless).
 
 ## Live deployment URLs (new Railway account blockcelestine7@gmail.com, project `bard`)
-- backend: **https://bard-production-e88b.up.railway.app**
-- mcp: **https://mcp-production-8d2e.up.railway.app**
+- backend: **https://[retired API hostname]**
+- mcp: **https://[retired MCP hostname]**
 - Postgres: internal (`${{Postgres.DATABASE_URL}}`)
 
 ## How to run

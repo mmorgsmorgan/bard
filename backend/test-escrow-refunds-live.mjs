@@ -27,7 +27,7 @@ import {
   ERC8183_ABI, BARD_JOB_HOOK_ABI, ERC20_ABI, JobStatus, JobStatusName,
 } from './erc8183-client.js';
 
-const ARC_RPC = 'https://rpc.testnet.arc.network';
+const ARC_RPC = 'https://rpc.testnet.arc.io';
 const KEYS = {
   W1: testKey('W1'),
   W2: testKey('W2'),

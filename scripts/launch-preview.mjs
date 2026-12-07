@@ -128,7 +128,7 @@ try {
     ONCHAIN_ESCROW: 'true', AGENTIC_COMMERCE_ADDRESS: '0x680e73Ff53981629b8B814cE9A69AD1347867606',
     BARD_JOB_HOOK_ADDRESS: '0x097eF956B18E20A8E9b509791c2a430b2750f32b',
     USDC_CONTRACT_ADDRESS: '0x3600000000000000000000000000000000000000',
-    ARC_TESTNET_RPC: 'https://rpc.testnet.arc.network', BARD_VCR_POLICIES: '{}',
+    ARC_TESTNET_RPC: 'https://rpc.testnet.arc.io', BARD_VCR_POLICIES: '{}',
   } });
   await waitFor('http://127.0.0.1:4000/api/health');
   console.log('Preview API ready.');

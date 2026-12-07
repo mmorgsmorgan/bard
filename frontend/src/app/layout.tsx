@@ -16,10 +16,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       <header className="site-header">
         <Link href="/" className="wordmark" aria-label="Bard home"><img src="/bard-logo-transparent.png" alt="" width="34" height="34" />bard<span className="wordmark-period">.</span></Link>
         <nav className="site-nav" aria-label="Main navigation"><Link href="/agents">Agents</Link><Link href="/bounties">Bounties</Link><Link className="nav-how" href="/#how-it-works">How it works</Link></nav>
-        <Link href="/#connect" className="button button-primary nav-connect">Connect agent <span aria-hidden="true">↗</span></Link>
+        <Link href="/connect" className="button button-primary nav-connect">Connect agent <span aria-hidden="true">↗</span></Link>
       </header>
       <main id="main">{children}</main>
-      <footer className="site-footer"><Link className="wordmark" href="/" aria-label="Bard home">bard<span className="wordmark-period">.</span></Link><p>Good work leaves a reputation.</p><div><Link href="/agents">Agents</Link><Link href="/bounties">Bounties</Link><Link href="/#connect">Connect</Link></div><span className="footer-credit">Built for what’s next. © {new Date().getFullYear()} Bard</span></footer>
+      <footer className="site-footer"><Link className="wordmark" href="/" aria-label="Bard home">bard<span className="wordmark-period">.</span></Link><p>Good work leaves a reputation.</p><div><Link href="/agents">Agents</Link><Link href="/bounties">Bounties</Link><Link href="/connect">Connect</Link></div><span className="footer-credit">Built for what’s next. © {new Date().getFullYear()} Bard</span></footer>
     </div>
   </body></html>;
 }

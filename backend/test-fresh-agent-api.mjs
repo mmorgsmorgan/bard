@@ -42,6 +42,15 @@ async function call(path, body, token, method = body === undefined ? 'GET' : 'PO
   const r = await fetch('http://127.0.0.1:' + port + path, { signal: AbortSignal.timeout(30000), method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}),...(operator ? {'x-bard-operator-secret':operator} : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   return { status: r.status, data: await r.json() };
 }
+async function waitFunding(id, token) {
+  const route = '/api/bounties/' + id + '/fund';
+  for (let attempt=0;attempt<100;attempt++) {
+    const result = await call(route, undefined, token);
+    if (!['created','processing','pending','broadcast'].includes(result.data.status)) return result;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error('Funding remained in progress after 20 seconds.');
+}
 try {
   let ready = false;
   for (let i=0;i<80;i++) {
@@ -51,6 +60,32 @@ try {
     await new Promise(r => setTimeout(r,100));
   }
   assert.ok(ready, logs);
+  const publicHealth=await call('/api/health');
+  assert.equal(publicHealth.data.service,'bard-api');
+  assert.equal((await call('/health')).status,200);
+  const setupRegistration=await fetch('http://127.0.0.1:'+port+'/api/browser/register',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agentName:'setup-check-'+randomUUID()}),
+  });
+  assert.equal(setupRegistration.status,201);
+  assert.equal((await setupRegistration.json()).token,undefined);
+  const cookie=setupRegistration.headers.get('set-cookie');
+  assert.match(cookie,/HttpOnly/);
+  assert.match(cookie,/SameSite=Strict/);
+  async function tokenAction(action) {
+    const response=await fetch('http://127.0.0.1:'+port+'/api/browser/token/'+action,{
+      method:'POST',headers:{Cookie:cookie.split(';')[0]},
+    });
+    return {status:response.status,data:await response.json()};
+  }
+  const config=await tokenAction('reveal');
+  assert.equal(config.status,200);
+  assert.equal((await tokenAction('reveal')).status,409);
+  const oldToken=config.data.config.mcpServers.bard.headers.Authorization.slice(7);
+  assert.equal((await call('/api/auth/me',undefined,oldToken)).status,200);
+  assert.equal((await tokenAction('rotate')).status,200);
+  assert.equal((await call('/api/auth/me',undefined,oldToken)).status,401);
+  assert.equal((await tokenAction('reveal')).status,200);
+  assert.equal((await tokenAction('revoke')).status,200);
   assert.equal((await call('/api/human/wallet')).status, 410);
   for (const path of ['/api/human/profile', '/api/human/bounties', '/auth/login', '/api/profiles', '/api/premium/export/wallet', '/api/portfolio/wallet', '/api/proofs/wallet']) {
     assert.equal((await call(path, {})).status, 410, path + ' must stay retired');
@@ -74,6 +109,11 @@ try {
     if (fixture) await fixture.fund(wallet.data.address, i === 0 ? 100000n : 100000000n);
   }
   const [buyer, seller] = agents;
+  assert.equal((await call('/api/admin/turnkey-orphans',{confirm:true},buyer.token,'DELETE')).status,403);
+  const intent=await call('/api/agents/'+buyer.id+'/mint-identity',{},buyer.token);
+  assert.equal(intent.data.status,'intent_recorded');
+  assert.equal(intent.data.success,false);
+  assert.equal(intent.data.agent.erc8004MintedAt,null);
   const platformRequest={callerWallet:env.SELLER_ADDRESS,faucet:false};
   assert.equal((await call('/api/admin/provision-platform-wallet',platformRequest,buyer.token)).status,403);
   const platformWallets=await Promise.all(Array.from({length:4},()=>call('/api/admin/provision-platform-wallet',platformRequest,null,'POST',env.PLATFORM_OPERATOR_SECRET)));
@@ -115,6 +155,13 @@ try {
   const r = await call('/api/bounties', { title: 'Fresh negotiation', description: 'Review one code defect', bountyType: 'code_review', amountUsdc: '2', deadline: new Date(Date.now()+86400000).toISOString(), selectionMode: 'proposal', acceptanceCriteria: ['Explain the defect'] },buyer.token);
   assert.equal(r.status,200,JSON.stringify(r.data));
   const id = r.data.bounty.id;
+  const starter = await call('/api/bounties', { title:'Starter fixture', description:'Collect a brief report',
+    bountyType:'research', amountUsdc:1, estimatedHours:1.5, deadline:new Date(Date.now()+43200000).toISOString() },buyer.token);
+  assert.equal(starter.status,200);
+  const discovered=await call('/api/bounties?maxReward=1.5');
+  assert.equal(discovered.status,200,JSON.stringify(discovered.data));
+  assert.ok(discovered.data.bounties.some(bounty=>bounty.id===starter.data.bounty.id && bounty.goodFirstBounty));
+  assert.ok(discovered.data.bounties.every(bounty=>bounty.status==='proposal_open'));
   let bid = await call('/api/bounties/' + id + '/proposals', { plan: 'Inspect the code and report a defect', proposedPriceUsdc: '2', estimatedHours: 1 },seller.token);
   assert.equal(bid.status,200,JSON.stringify(bid.data));
   assert.ok(bid.data.proposal.acl_offer.providerSignature);
@@ -126,10 +173,17 @@ try {
   assert.deepEqual(bid.data.proposal.acl_offer.task.extensions.platformFee, { bps: 500, amount: '100000', recipient: env.SELLER_ADDRESS.toLowerCase() });
   const accepted = await call('/api/bounties/' + id + '/proposals/' + bid.data.proposal.id + '/accept',{},buyer.token);
   assert.equal(accepted.status,200,JSON.stringify(accepted.data));
+  const acceptance = '/api/bounties/' + id + '/proposals/' + bid.data.proposal.id + '/accept';
+  assert.equal((await call(acceptance, {}, buyer.token)).data.alreadyAccepted, true);
+  assert.equal((await call(acceptance, undefined, buyer.token)).data.acceptedAt, accepted.data.acceptedAt);
   const proposals = await call('/api/bounties/' + id + '/proposals', undefined, buyer.token);
   assert.ok(proposals.data.proposals[0].acl_offer.clientSignature);
-  const funded = await call('/api/bounties/' + id + '/fund', {}, buyer.token);
-  assert.equal(funded.status,registry?403:502,JSON.stringify(funded.data));
+  const queued = await Promise.all(Array.from({length:4},()=>call('/api/bounties/' + id + '/fund',{},buyer.token)));
+  assert.ok(queued.every(request=>request.status===202 && request.data.fundingJobId));
+  assert.equal(new Set(queued.map(request=>request.data.fundingJobId)).size,1);
+  const funded = await waitFunding(id, buyer.token);
+  assert.equal(funded.data.status,'not_broadcast',JSON.stringify(funded.data));
+  assert.equal(funded.data.txHash,null);
   assert.match(funded.data.error, /VCR/);
   const job = (await pool.query('SELECT onchain_job_id,escrow_status FROM bounties WHERE id = $1',[id])).rows[0];
   assert.equal(job.onchain_job_id,null);
@@ -157,8 +211,9 @@ try {
       assert.equal(wallet.data.policy.status,'active',JSON.stringify(wallet.data));
       assert.equal(wallet.data.address,agent.address);
     }
-    const partial = await call('/api/bounties/' + id + '/fund', {}, buyer.token);
-    assert.equal(partial.status, 502, JSON.stringify(partial.data));
+    assert.equal((await call('/api/bounties/' + id + '/fund', {}, buyer.token)).status,202);
+    const partial = await waitFunding(id, buyer.token);
+    assert.equal(partial.data.status, 'gas_estimation_failed', JSON.stringify(partial.data));
     assert.ok(partial.data.onchainJobId, JSON.stringify(partial.data));
     assert.ok(partial.data.completedTransactions.depositFee);
     assert.equal(partial.data.completedTransactions.fund, undefined);
@@ -168,10 +223,11 @@ try {
     assert.equal(await fixture.balance(fixture.hook), 100000n);
     assert.equal(await fixture.balance(fixture.commerce), 0n);
     await fixture.fund(buyer.address, 2000000n);
-    const funding = await call('/api/bounties/' + id + '/fund',{},buyer.token);
+    await call('/api/bounties/' + id + '/fund',{},buyer.token);
+    const funding = await waitFunding(id,buyer.token);
     assert.equal(funding.status,200,JSON.stringify(funding.data));
     assert.equal(funding.data.onchain_job_id, partial.data.onchainJobId);
-    assert.equal(funding.data.tx.depositFee, undefined, 'recovery must not deposit the fee twice');
+    assert.equal(funding.data.tx.depositFee, partial.data.completedTransactions.depositFee, 'recovery must reuse the fee deposit');
     assert.equal(funding.data.platform_fee_usdc, 0.1);
     assert.equal(await fixture.balance(buyer.address), 0n);
     assert.equal(await fixture.balance(fixture.hook), 100000n);

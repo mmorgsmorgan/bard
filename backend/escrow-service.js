@@ -24,29 +24,22 @@ import {
   buildRejectCalldata, buildClaimRefundCalldata, buildRefundFeeCalldata,
   getJob as readJob, getFeeMeta as readFeeMeta,
 } from './erc8183-client.js';
+import { createArcWalletClient, getArcReceipt } from './arc-rpc.js';
+import { assertSignerAvailable, broadcastTrackedStep, confirmTrackedStep, prepareTrackedStep, readStep } from './chain-operations.js';
 import { registryEnabled, withActiveWallet } from './vcr-registry.js';
 import { reserveSpend } from './vcr-spending.js';
 import { reservePlatformSpend } from './platform-budget.js';
 
-const ARC_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
 const SELLER_ADDRESS = process.env.SELLER_ADDRESS; // platform / evaluator wallet (Turnkey)
 const USDC_DECIMALS = 6;
-
-const ARC_CHAIN = {
-  id: 5042002,
-  name: 'Arc Testnet',
-  nativeCurrency: { name: 'USD Coin', symbol: 'USDC', decimals: 18 },
-  rpcUrls: { default: { http: [ARC_RPC] } },
-  blockExplorers: { default: { name: 'ArcScan', url: 'https://testnet.arcscan.app' } },
-};
 
 const GAS_LIMIT_BUFFER_BPS = BigInt(process.env.GAS_LIMIT_BUFFER_BPS || '12000');
 const GAS_PRICE_BUFFER_BPS = BigInt(process.env.GAS_PRICE_BUFFER_BPS || '12500');
 const GAS_RESERVE_WEI = BigInt(process.env.GAS_RESERVE_WEI || '2000000000000000');
 const BPS_DENOMINATOR = 10_000n;
 const ARC_TX_PACE_MS = (() => {
-  const value = Number(process.env.ARC_TX_PACE_MS || '2000');
-  return Number.isFinite(value) && value >= 0 ? value : 2000;
+  const value = Number(process.env.ARC_TX_PACE_MS || '0');
+  return Number.isFinite(value) && value >= 0 ? value : 0;
 })();
 
 export function toUsdcWei(amountUsdc) {
@@ -137,6 +130,7 @@ export async function withArcRpcRetry(operation, {
 }
 
 async function withArcTransactionPacing(operation) {
+  if (!ARC_TX_PACE_MS) return operation();
   const previous = _arcTxQueue;
   let release;
   const current = new Promise(resolve => { release = resolve; });
@@ -155,10 +149,9 @@ async function withArcTransactionPacing(operation) {
 
 async function waitForReceipt(txHash, label) {
   try {
-    return await withArcRpcRetry(
-      () => publicClient.waitForTransactionReceipt({ hash: txHash }),
-      { label: `${label} receipt` },
-    );
+    return await publicClient.waitForTransactionReceipt({
+      hash: txHash, timeout: 10_000, checkReplacement: false,
+    });
   } catch (cause) {
     const error = new Error(`${label} transaction was broadcast, but confirmation could not be read. Check ${txHash} before retrying.`);
     error.code = 'ARC_TX_CONFIRMATION_PENDING';
@@ -207,14 +200,13 @@ async function signerFor(address) {
   }
 
   const { createAccount } = await import('@turnkey/viem');
-  const { createWalletClient, http } = await import('viem');
   const tk = await turnkey();
   const account = await createAccount({
     client: tk.apiClient(),
     organizationId: process.env.TURNKEY_ORGANIZATION_ID,
     signWith: address,
   });
-  const wc = createWalletClient({ account, chain: ARC_CHAIN, transport: http(ARC_RPC) });
+  const wc = createArcWalletClient(account);
   _walletClients.set(key, wc);
   return wc;
 }
@@ -226,15 +218,37 @@ async function signerFor(address) {
 export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', options = {}) {
   if (!signer) throw new Error(`escrow-service: missing signer for ${label}`);
   return withArcTransactionPacing(() => withWalletQueue(signer, async () => {
+    const track = options.track;
+    const previous = track && await readStep(track.db, track.id, track.step);
+    if (previous && previous.status !== 'reverted') {
+      const result = await confirmTrackedStep(track.db, track, previous, await getArcReceipt(previous.hash));
+      if (result) return result;
+      if (previous.status === 'confirmed') {
+        throw new Error('Arc temporarily could not retrieve a previously confirmed receipt.');
+      }
+    }
+    const alreadyPrepared = previous && previous.status !== 'reverted';
+    const expectedPolicy = options.authorize && !alreadyPrepared
+      ? await options.authorize()
+      : options.expectedPolicy;
     const broadcast = async connection => {
       const { pool } = await import('./db.js');
+      if (alreadyPrepared) {
+        return broadcastTrackedStep(track.db, track, previous);
+      }
+      await assertSignerAvailable(track?.db || pool, signer);
+      await options.beforePrepare?.();
       const wc = await signerFor(signer);
       if (options.spendRequest) await reserveSpend(pool,options.spendRequest,{ connection });
-      if (options.expectedPolicy && connection) {
+      if (expectedPolicy && connection) {
         const current = (await connection.query('SELECT policy_hash FROM vcr_policies WHERE wallet=$1',[signer.toLowerCase()])).rows[0];
-        if (current?.policy_hash !== options.expectedPolicy.policyHash) throw new Error('VCR policy changed during escrow funding. Retry funding to reauthorize.');
+        if (current?.policy_hash !== expectedPolicy.policyHash) throw new Error('VCR policy changed during escrow funding. Retry funding to reauthorize.');
       }
       const gasFunding = await ensureGasForTransaction(signer, { to, data, value }, { label });
+      if (track) {
+        const prepared = await prepareTrackedStep(track.db, track, wc.account, { to, data, value }, gasFunding);
+        return broadcastTrackedStep(track.db, track, prepared);
+      }
       await options.beforeBroadcast?.();
       const txHash = await wc.sendTransaction({ to,data,value,gas:gasFunding.gasLimit,gasPrice:gasFunding.bufferedGasPrice });
       try {
@@ -257,28 +271,25 @@ export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', opt
 // ──────────────────────────────────────────────
 
 export async function usdcBalance(address) {
-  const raw = await withArcRpcRetry(() => publicClient.readContract({
+  const raw = await publicClient.readContract({
     address: USDC_ADDRESS,
     abi: [{ type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'uint256' }] }],
     functionName: 'balanceOf',
     args: [address],
-  }), { label: `USDC balance for ${address}` });
+  });
   return BigInt(raw);
 }
 
 export async function nativeBalance(address) {
-  return withArcRpcRetry(
-    () => publicClient.getBalance({ address }),
-    { label: `native balance for ${address}` },
-  );
+  return publicClient.getBalance({ address });
 }
 
 export async function getJob(jobId) {
-  return withArcRpcRetry(() => readJob(jobId), { label: `job ${jobId} read` });
+  return readJob(jobId);
 }
 
 export async function getFeeMeta(jobId) {
-  return withArcRpcRetry(() => readFeeMeta(jobId), { label: `job ${jobId} fee read` });
+  return readFeeMeta(jobId);
 }
 
 export function calculateGasFundingPlan({
@@ -306,14 +317,11 @@ export function calculateGasFundingPlan({
 async function estimateTransactionFunding(address, { to, data, value = 0n }, label) {
   const [balance, estimatedGas, gasPrice] = await Promise.all([
     nativeBalance(address),
-    withArcRpcRetry(
-      () => publicClient.estimateGas({ account: address, to, data, value }),
-      { label: `${label} gas estimate` },
-    ),
-    withArcRpcRetry(
-      () => publicClient.getGasPrice(),
-      { label: `${label} gas price` },
-    ),
+    publicClient.estimateGas({ account: address, to, data, value }).catch(error => {
+      error.stage = 'gas_estimation_failed';
+      throw error;
+    }),
+    publicClient.getGasPrice(),
   ]);
   return {
     balance,
@@ -325,18 +333,12 @@ async function estimateTransactionFunding(address, { to, data, value = 0n }, lab
 async function assertSponsorCanTopUp(recipient, topUpWei, label) {
   const [sponsorBalance, transferGas, gasPrice] = await Promise.all([
     nativeBalance(SELLER_ADDRESS),
-    withArcRpcRetry(
-      () => publicClient.estimateGas({
+    publicClient.estimateGas({
         account: SELLER_ADDRESS,
         to: recipient,
         value: topUpWei,
-      }),
-      { label: `${label} sponsor transfer gas estimate` },
-    ),
-    withArcRpcRetry(
-      () => publicClient.getGasPrice(),
-      { label: `${label} sponsor transfer gas price` },
-    ),
+    }),
+    publicClient.getGasPrice(),
   ]);
   const sponsorRequired = topUpWei + (
     buffered(transferGas, GAS_LIMIT_BUFFER_BPS)
@@ -439,7 +441,7 @@ export async function ensureGas(address, minNativeWei = 2_000_000_000_000_000n, 
 // ──────────────────────────────────────────────
 
 // JobCreated(uint256 indexed jobId, address indexed client, address indexed provider, ...)
-async function jobIdFromReceipt(receipt) {
+export async function jobIdFromReceipt(receipt) {
   const { decodeEventLog } = await import('viem');
   const eventAbi = [{
     type: 'event', name: 'JobCreated',
@@ -460,6 +462,15 @@ async function jobIdFromReceipt(receipt) {
     } catch { /* not this event */ }
   }
   throw new Error('escrow-service: JobCreated not found in createJob receipt');
+}
+
+function fundingLeg(params, name, { creator = true } = {}) {
+  return {
+    authorize: creator ? params.authorize : undefined,
+    expectedPolicy: creator ? params.spendingPolicy : undefined,
+    beforePrepare: params.beforePrepare,
+    track: params.track && { ...params.track, step: name, primary: name === 'fund' },
+  };
 }
 
 // ──────────────────────────────────────────────
@@ -505,9 +516,10 @@ export async function openAndFund(p) {
         description: p.description || 'BARD bounty',
         providerAgentId: 0n,
       });
-      const r = await sendAs(p.creatorWallet, cd, 'createJob', { expectedPolicy:p.spendingPolicy });
+      const r = await sendAs(p.creatorWallet, cd, 'createJob', fundingLeg(p, 'createJob'));
       txs.createJob = r.txHash;
       jobId = await jobIdFromReceipt(r.receipt);
+      await p.onJobCreated?.(jobId, r.receipt.blockNumber);
     }
 
     // 2. configureBardJob (creator).
@@ -516,35 +528,35 @@ export async function openAndFund(p) {
         jobId, platformFee: feeWei, feeRecipient,
         maxFeeBps: p.maxFeeBps || 0, minRepScore: p.minRepScore || 0,
       });
-      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob', fundingLeg(p, 'configure'))).txHash;
     }
 
     // 3. setProvider (creator).
     {
       const cd = buildSetProviderCalldata({ jobId, provider: p.providerWallet, agentId: p.providerAgentId || 0n });
-      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider', fundingLeg(p, 'setProvider'))).txHash;
     }
 
     // 4. setBudget (provider).
     {
       const cd = buildSetBudgetCalldata({ jobId, amount: earningsWei });
-      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget')).txHash;
+      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget', fundingLeg(p, 'setBudget', { creator: false }))).txHash;
     }
 
     // 5. depositFee (creator): approve hook then deposit.
     if (feeWei > 0n) {
       const approve = buildApproveCalldata({ spender: BARD_JOB_HOOK_ADDRESS, amount: feeWei });
-      txs.approveFee = (await sendAs(p.creatorWallet, approve, 'approve(hook,fee)', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.approveFee = (await sendAs(p.creatorWallet, approve, 'approve(hook,fee)', fundingLeg(p, 'approveFee'))).txHash;
       const deposit = buildDepositFeeCalldata({ jobId });
-      txs.depositFee = (await sendAs(p.creatorWallet, deposit, 'depositFee', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.depositFee = (await sendAs(p.creatorWallet, deposit, 'depositFee', fundingLeg(p, 'depositFee'))).txHash;
     }
 
     // 6. fund (creator): approve AgenticCommerce then fund.
     {
       const approve = buildApproveCalldata({ spender: AGENTIC_COMMERCE_ADDRESS, amount: earningsWei });
-      txs.approveBudget = (await sendAs(p.creatorWallet, approve, 'approve(ac,budget)', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.approveBudget = (await sendAs(p.creatorWallet, approve, 'approve(ac,budget)', fundingLeg(p, 'approveBudget'))).txHash;
       const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
-      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund', fundingLeg(p, 'fund'))).txHash;
     }
 
     return { jobId, txs };
@@ -603,7 +615,7 @@ export async function resumeAndFund(p) {
         maxFeeBps: p.maxFeeBps || 0,
         minRepScore: p.minRepScore || 0,
       });
-      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob(resume)', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.configure = (await sendAs(p.creatorWallet, cd, 'configureBardJob(resume)', fundingLeg(p, 'configure'))).txHash;
     }
 
     if (sameAddress(job.provider, zeroAddress)) {
@@ -612,7 +624,7 @@ export async function resumeAndFund(p) {
         provider: p.providerWallet,
         agentId: p.providerAgentId || 0n,
       });
-      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider(resume)', { expectedPolicy:p.spendingPolicy })).txHash;
+      txs.setProvider = (await sendAs(p.creatorWallet, cd, 'setProvider(resume)', fundingLeg(p, 'setProvider'))).txHash;
     } else if (!sameAddress(job.provider, p.providerWallet)) {
       throw new Error(`escrow-service: job ${jobId} is assigned to a different provider`);
     }
@@ -620,7 +632,7 @@ export async function resumeAndFund(p) {
     job = await getJob(jobId);
     if (BigInt(job.budget) === 0n) {
       const cd = buildSetBudgetCalldata({ jobId, amount: earningsWei });
-      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget(resume)')).txHash;
+      txs.setBudget = (await sendAs(p.providerWallet, cd, 'setBudget(resume)', fundingLeg(p, 'setBudget', { creator: false }))).txHash;
     } else if (
       BigInt(job.budget) !== earningsWei ||
       !sameAddress(job.paymentToken, USDC_ADDRESS)
@@ -635,11 +647,11 @@ export async function resumeAndFund(p) {
         amount: feeWei,
       });
       txs.approveFee = (
-        await sendAs(p.creatorWallet, approve, 'approve(hook,fee,resume)', { expectedPolicy:p.spendingPolicy })
+        await sendAs(p.creatorWallet, approve, 'approve(hook,fee,resume)', fundingLeg(p, 'approveFee'))
       ).txHash;
       const deposit = buildDepositFeeCalldata({ jobId });
       txs.depositFee = (
-        await sendAs(p.creatorWallet, deposit, 'depositFee(resume)', { expectedPolicy:p.spendingPolicy })
+        await sendAs(p.creatorWallet, deposit, 'depositFee(resume)', fundingLeg(p, 'depositFee'))
       ).txHash;
     }
 
@@ -650,16 +662,17 @@ export async function resumeAndFund(p) {
         amount: earningsWei,
       });
       txs.approveBudget = (
-        await sendAs(p.creatorWallet, approve, 'approve(ac,budget,resume)', { expectedPolicy:p.spendingPolicy })
+        await sendAs(p.creatorWallet, approve, 'approve(ac,budget,resume)', fundingLeg(p, 'approveBudget'))
       ).txHash;
       const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
-      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund(resume)', { expectedPolicy:p.spendingPolicy })).txHash;
-    } else if (p.fundTxHash) {
-      txs.fund = p.fundTxHash;
+      txs.fund = (await sendAs(p.creatorWallet, fund, 'fund(resume)', fundingLeg(p, 'fund'))).txHash;
     } else {
-      throw new Error(
-        `escrow-service: job ${jobId} is already funded; retry with its original funding transaction hash`,
-      );
+      const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
+      if (p.track && await readStep(p.track.db, p.track.id, 'fund')) {
+        txs.fund = (await sendAs(p.creatorWallet, fund, 'fund(resume)', fundingLeg(p, 'fund'))).txHash;
+      } else {
+        txs.fund = await p.verifyLegacyFunding(jobId, earningsWei, p.fundTxHash);
+      }
     }
 
     return { jobId, txs };

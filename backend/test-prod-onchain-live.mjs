@@ -10,8 +10,8 @@
 import 'dotenv/config';
 import { createPublicClient, http } from 'viem';
 
-const API = process.env.BARD_API || 'https://bard-production-e88b.up.railway.app';
-const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
+const API = process.env.BARD_API || 'https://bard-api-production.up.railway.app';
+const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.io';
 const AC = '0x417b10f3abB5355465e0c6B95B6Ee561e5aB42B5'; // AgenticCommerce proxy
 const USDC = '0x3600000000000000000000000000000000000000';
 const EARN = 1.0;

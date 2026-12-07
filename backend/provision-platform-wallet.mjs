@@ -24,7 +24,7 @@ const ORG = process.env.TURNKEY_ORGANIZATION_ID;
 const PRIV = process.env.TURNKEY_API_PRIVATE_KEY;
 const PUB = process.env.TURNKEY_API_PUBLIC_KEY;
 const CIRCLE = process.env.CIRCLE_API_KEY;
-const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
+const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 
 function require(env, name) {

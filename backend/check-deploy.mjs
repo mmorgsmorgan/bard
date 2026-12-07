@@ -128,7 +128,7 @@ async function main() {
   // ── 3. USDC contract reachable on RPC ───────────────────
   section('3. USDC contract');
   const usdcRaw = process.env.USDC_CONTRACT_ADDRESS;
-  const rpc = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
+  const rpc = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.io';
   const chainId = 5042002;
   let usdcAddr = usdcRaw || ARC_USDC;
   let usdcOk = false;

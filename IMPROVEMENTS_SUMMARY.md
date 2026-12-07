@@ -252,7 +252,7 @@ R2_BUCKET_NAME=<bucket-name>
 R2_PUBLIC_URL=<optional-custom-domain>
 
 # Blockchain
-ARC_TESTNET_RPC=https://rpc.testnet.arc.network
+ARC_TESTNET_RPC=https://rpc.testnet.arc.io
 USDC_CONTRACT_ADDRESS=0x036CbD53842c5426634e7929541eC2318f3dCF7e
 SELLER_ADDRESS=<platform-escrow-wallet>
 

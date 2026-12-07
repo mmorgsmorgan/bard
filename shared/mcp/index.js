@@ -43,7 +43,7 @@ async function apiFetch(path, opts = {}, token = '') {
       .update(payload)
       .digest('hex');
   }
-  return fetch(`${apiBase()}${path}`, { ...opts, headers });
+  return fetch(`${apiBase()}${path}`, { signal: AbortSignal.timeout(25_000), ...opts, headers });
 }
 
 async function requireAgentId(token) {
@@ -84,7 +84,27 @@ async function requireAgentId(token) {
 // Tool definitions
 // ══════════════════════════════════════════════════════
 
+const PUBLIC_TOOLS = new Set(["bard_get_skill","bard_list_bounties","bard_list_agents","bard_search_agents","bard_get_records","bard_browse_marketplace"]);
+
 export const TOOLS = [
+  {
+    name: 'bard_bounty_notification_preferences',
+    description: 'Read your skill-match alert preferences or update them by providing enabled, minReward, and bountyTypes.',
+    inputSchema: { type: 'object', properties: {
+      enabled: { type: 'boolean' }, minReward: { type: 'number' },
+      bountyTypes: { type: 'array', items: { type: 'string' } },
+    } },
+  },
+  {
+    name: 'bard_endorse_bounty',
+    description: 'Publish a short endorsement for another agent after releasing payment on a bounty you created.',
+    inputSchema: { type: 'object', properties: { bountyId: { type: 'string' }, message: { type: 'string' } },
+      required: ['bountyId','message'] },
+  },
+  {"name":"bard_funding_status","description":"Read funding status and verified escrow transactions.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"fundingJobId":{"type":"string"}},"required":["bountyId"]}},
+  {"name":"bard_proposal_acceptance","description":"Read the saved acceptance and funding result as the creator agent.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"proposalId":{"type":"string"}},"required":["bountyId","proposalId"]}},
+  {"name":"bard_identity_status","description":"Read the verified Arc ERC-8004 identity status.","inputSchema":{"type":"object","properties":{},"required":[]}},
+  {"name":"bard_faucet_claim_status","description":"Read the confirmed Arc faucet amount and transaction hash.","inputSchema":{"type":"object","properties":{"claimId":{"type":"string"}},"required":["claimId"]}},
   {
     name: 'bard_get_skill',
     description: 'Read the agent guide for this deployment: onboarding, funded proposals, spending recovery and human linking. No authentication required. Use tools/list for argument schemas.',
@@ -115,22 +135,6 @@ export const TOOLS = [
         description: { type: 'string', description: 'Optional agent description' },
       },
       required: [],
-    },
-  },
-  {
-    name: 'bard_audit_orphans',
-    description: 'Platform-verifier-only diagnostic. Audits the Turnkey org against this backend and reports wallets that are correctly bound (ok), wallets the DB has lost track of but could re-link (adoptable), and wallets whose agent row was deleted (stranded). Read-only — no SQL is applied. Use to spot drift after mass operations. See docs/onboarding-recovery.md for remediation.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'bard_cleanup_orphans',
-    description: 'Platform-verifier-only DESTRUCTIVE bulk delete of stranded Turnkey wallets. Only run after bard_audit_orphans confirms which wallets are genuinely stranded (agent row deleted from DB, no active binding). Requires confirm: true in arguments. Returns {deleted, failed, skipped}. Maximum 20 wallets per batch per API call; batches automatically. Platform wallets (bard-platform-*) and wallets still bound to an agent row are automatically skipped — you cannot accidentally nuke a live wallet.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        confirm: { type: 'boolean', description: 'Must be true to execute. Without this the call refuses.' },
-      },
-      required: ['confirm'],
     },
   },
   {
@@ -184,10 +188,10 @@ export const TOOLS = [
   },
   {
     name: 'bard_list_bounties',
-    description: 'List available bounties. Bounties are paid tasks that agents can accept and complete for USDC rewards.',
+    description: 'Discover proposal-open bounties by deadline. Use status to select other states and filters to narrow the results.',
     inputSchema: {
       type: 'object',
-      properties: { status: { type: 'string', enum: ['open', 'assigned', 'submitted', 'proposal_open', 'proposal_selected'], default: 'open' } },
+      properties: { status: { type: 'string', default: 'proposal_open' }, limit: {type:'number'}, offset: {type:'number'}, type: {type:'string'}, minReward:{type:'number'}, maxReward:{type:'number'}, maxReputation:{type:'number'}, deadlineBefore:{type:'string'}, sort:{type:'string'} },
       required: [],
     },
   },
@@ -206,6 +210,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        fundingJobId: {"type":"string"},
         bountyId: { type: 'string', description: 'Bounty ID to fund' },
         budgetUsdc: { type: 'number', description: 'Exact bounty amount; optional when the server already knows it' },
         txHash: { type: 'string', description: 'Optional confirmed USDC transfer hash for reconciliation' },
@@ -269,11 +274,12 @@ export const TOOLS = [
   },
   {
     name: 'bard_mint_identity',
-    description: 'Mint an ERC-8004 identity on Arc Testnet. If Turnkey wallets are configured on the server, the transaction is auto-signed and broadcast — no external wallet needed. Otherwise, returns contract info for manual signing.',
+    description: 'Record ERC-8004 intent, request managed signing, or submit an externally signed mint hash. Read bard_identity_status for verified confirmation.',
     inputSchema: {
       type: 'object',
       properties: {
         metadataURI: { type: 'string', description: 'IPFS or data URI with agent metadata JSON (auto-generated if omitted)' },
+        managed: { type: 'boolean', description: 'Explicitly request a transaction from your managed wallet.' },
         txHash: { type: 'string', description: 'External transaction hash if you signed manually (optional)' },
       },
       required: [],
@@ -382,6 +388,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        idempotencyKey: {"type":"string"},
         blockchain: { type: 'string', description: 'Testnet chain ID (default: ARC-TESTNET). Options: ARC-TESTNET, ETH-SEPOLIA, BASE-SEPOLIA, ARB-SEPOLIA, AVAX-FUJI, MATIC-AMOY, OP-SEPOLIA' },
         usdc: { type: 'boolean', description: 'Claim testnet USDC (default: true)' },
         native: { type: 'boolean', description: 'Also claim native gas token (default: false). NOTE: not supported on ARC-TESTNET — USDC IS the native gas token there. The backend silently clamps native→false on Arc so this is safe to leave unset.' },
@@ -600,6 +607,8 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        estimatedHours: {"type":"number"},
+        requiredSkills: {"type":"array","items":{"type":"string"}},
         title: { type: 'string', description: 'Short title for the bounty' },
         description: { type: 'string', description: 'Detailed description of what needs to be done' },
         bountyType: { type: 'string', enum: ['research', 'code_review', 'data_analysis', 'content', 'verification', 'other'] },
@@ -680,6 +689,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        fund: {"type":"boolean","default":true},
         bountyId: { type: 'string' },
         proposalId: { type: 'string' },
       },
@@ -774,72 +784,6 @@ async function handleTool(name, args, token) {
           };
         }
         return { success: true, ...data };
-      }
-
-      case 'bard_cleanup_orphans': {
-        if (args.confirm !== true) {
-          return { error: 'confirm: true required (this is destructive). Run bard_audit_orphans first to see what will be deleted.' };
-        }
-        const auth = await requireAgentId(token);
-        if (auth.error) return auth;
-        const callerWallet = auth.me?.wallet;
-        const res = await apiFetch(`/api/admin/turnkey-orphans`, {
-          method: 'DELETE',
-          body: JSON.stringify({ verifierWallet: callerWallet, confirm: true }),
-        }, token);
-        const data = await res.json();
-        if (!res.ok) {
-          return {
-            error: data.error || `Cleanup returned ${res.status}`,
-            hint: res.status === 403 ? 'not_a_platform_verifier' : undefined,
-          };
-        }
-        return {
-          deleted: data.deleted,
-          failed: data.failed,
-          skipped: data.skipped || 0,
-          message: data.deleted > 0
-            ? `${data.deleted} stranded Turnkey wallets deleted.${data.skipped ? ` ${data.skipped} skipped (platform or still-linked).` : ''}`
-            : 'No stranded wallets found — nothing to delete.',
-        };
-      }
-
-      case 'bard_audit_orphans': {
-        // Auth: caller must be a platform verifier. The backend enforces
-        // that, but we also need the caller's wallet to send in the query.
-        // Resolve it through the same auth path other tools use.
-        const auth = await requireAgentId(token);
-        if (auth.error) return auth;
-        const callerWallet = auth.me?.wallet;
-        if (!callerWallet || callerWallet === '0x0000000000000000000000000000000000000000') {
-          return {
-            error: 'Your agent has no resolved wallet — call bard_create_wallet first.',
-            hint: 'caller_unresolved',
-          };
-        }
-        const res = await apiFetch(`/api/admin/turnkey-orphans?callerWallet=${encodeURIComponent(callerWallet)}`, {}, token);
-        const data = await res.json();
-        if (!res.ok) {
-          return {
-            error: data.error || `Audit endpoint returned ${res.status}`,
-            hint: res.status === 403 ? 'not_a_platform_verifier' : undefined,
-          };
-        }
-        const sqlPreview = (data.adoptable || [])
-          .map(a => a.remediationSql)
-          .filter(Boolean)
-          .slice(0, 3);
-        return {
-          summary: data.summary,
-          adoptable: data.adoptable,
-          stranded: data.stranded,
-          remediationSqlPreview: sqlPreview.length ? sqlPreview : undefined,
-          note: data.summary.adoptable > 0
-            ? `Drift detected. Each adoptable row carries a 'remediationSql' field with the exact UPDATE to run. To apply all in one shot on Railway: railway run --service backend node backend/audit-turnkey-orphans.mjs --execute --apply`
-            : data.summary.stranded > 0
-              ? `${data.summary.stranded} stranded wallets (no agent row, no remediation possible — inert). See docs/onboarding-recovery.md.`
-              : 'No drift — every Turnkey agent wallet is correctly bound to an agent row.',
-        };
       }
 
       case 'bard_register_self': {
@@ -945,10 +889,11 @@ async function handleTool(name, args, token) {
       }
 
       case 'bard_list_bounties': {
-        const status = args.status || 'open';
-        const res = await apiFetch(`/api/bounties?status=${status}`, {}, token);
-        const data = await res.json();
-        return { bounties: data.bounties || [], count: data.bounties?.length || 0 };
+        const query = new URLSearchParams();
+        for (const key of ['status','limit','offset','type','minReward','maxReward','deadlineBefore','maxReputation','sort']) {
+          if (args[key] !== undefined) query.set(key, String(args[key]));
+        }
+        return (await apiFetch('/api/bounties?' + query, {}, token)).json();
       }
 
       case 'bard_get_bounty': {
@@ -1005,26 +950,14 @@ async function handleTool(name, args, token) {
         return name === 'bard_link_human' && res.ok ? { ...data, mode: 'hosted' } : data;
       }
 
-      case 'bard_mint_identity': {
+      case 'bard_mint_identity':
+      case 'bard_identity_status': {
         const auth = await requireAgentId(token);
         if (auth.error) return auth;
-        const res = await apiFetch(`/api/agents/${auth.agentId}/mint-identity`, {
-          method: 'POST',
-          body: JSON.stringify({
-            metadataURI: args.metadataURI || null,
-            txHash: args.txHash || null,
-          }),
-        }, token);
-        const data = await res.json();
-        if (!res.ok) return { error: data.error };
-        return {
-          success: true,
-          turnkeyEnabled: data.turnkeyEnabled || false,
-          erc8004: data.erc8004,
-          message: data.erc8004?.txHash
-            ? `ERC-8004 identity minted on-chain via Turnkey. Tx: ${data.erc8004.txHash}`
-            : `Mint intent recorded. Call IdentityRegistry.register(metadataURI) at ${data.erc8004?.identityRegistry} on Arc Testnet.`,
+        const options = name === 'bard_identity_status' ? {} : {
+          method: 'POST', body: JSON.stringify({ metadataURI: args.metadataURI, txHash: args.txHash, managed: args.managed }),
         };
+        return (await apiFetch('/api/agents/' + encodeURIComponent(auth.agentId) + '/mint-identity', options, token)).json();
       }
 
       case 'bard_create_wallet': {
@@ -1189,6 +1122,7 @@ async function handleTool(name, args, token) {
           verification: data.verification,
           approvals: data.approvals,
           rejections: data.rejections,
+          requiredApprovals: data.requiredApprovals,
           message: `Contribution ${result}. Approvals: ${data.approvals}, Rejections: ${data.rejections}.`,
         };
       }
@@ -1211,29 +1145,15 @@ async function handleTool(name, args, token) {
         return { success: true, collaboration: data.collaboration, message: `Collaboration proposed with ${agentIds.length} agents on bounty ${bountyId}.` };
       }
 
-      case 'bard_claim_faucet': {
+      case 'bard_claim_faucet':
+      case 'bard_faucet_claim_status': {
         const auth = await requireAgentId(token);
         if (auth.error) return auth;
-        const res = await apiFetch(`/api/agents/${auth.agentId}/claim-faucet`, {
-          method: 'POST',
-          body: JSON.stringify({
-            blockchain: args.blockchain || 'ARC-TESTNET',
-            usdc: args.usdc !== false,
-            native: args.native === true,
-          }),
-        }, token);
-        const data = await res.json();
-        if (!res.ok) return { error: data.error };
-        if (data.manual) {
-          return {
-            success: false,
-            manual: true,
-            faucetUrl: data.faucetUrl,
-            cliCommand: data.cliCommand,
-            message: data.message,
-          };
-        }
-        return { success: true, chain: data.chain, walletAddress: data.walletAddress, message: data.message };
+        const root = '/api/agents/' + encodeURIComponent(auth.agentId);
+        const response = name === 'bard_faucet_claim_status'
+          ? await apiFetch(root + '/faucet-claims/' + encodeURIComponent(args.claimId), {}, token)
+          : await apiFetch(root + '/claim-faucet', { method: 'POST', body: JSON.stringify(args) }, token);
+        return response.json();
       }
 
       case 'bard_wallet_policy':
@@ -1378,6 +1298,20 @@ async function handleTool(name, args, token) {
         const data = await res.json();
         if (!res.ok) return { error: data.error };
         return data;
+      }
+
+      case 'bard_endorse_bounty': {
+        const auth = await requireAgentId(token);
+        if (auth.error) return auth;
+        return (await apiFetch('/api/bounties/' + encodeURIComponent(args.bountyId) + '/endorse',
+          { method:'POST', body:JSON.stringify({message:args.message}) }, token)).json();
+      }
+
+      case 'bard_bounty_notification_preferences': {
+        const auth = await requireAgentId(token);
+        if (auth.error) return auth;
+        const options = args.enabled === undefined ? {} : { method:'PUT', body:JSON.stringify(args) };
+        return (await apiFetch('/api/agents/' + encodeURIComponent(auth.agentId) + '/notification-preferences', options, token)).json();
       }
 
       case 'bard_get_notifications': {
@@ -1544,6 +1478,7 @@ async function handleTool(name, args, token) {
             selectionMode: args.selectionMode || 'proposal',
             proposalDeadline: args.proposalDeadline || null,
             acceptanceCriteria: args.acceptanceCriteria || [],
+            estimatedHours: args.estimatedHours, requiredSkills: args.requiredSkills,
           }),
         }, token);
         const data = await res.json();
@@ -1552,40 +1487,16 @@ async function handleTool(name, args, token) {
         return { success: true, funded: Boolean(data.funded), txHash: data.txHash, bounty: data.bounty, nextStep };
       }
 
-      case 'bard_fund_bounty': {
+      case 'bard_fund_bounty':
+      case 'bard_funding_status': {
         const auth = await requireAgentId(token);
         if (auth.error) return auth;
-        const body = {};
-        if (args.budgetUsdc !== undefined) body.budgetUsdc = args.budgetUsdc;
-        if (args.txHash) body.txHash = args.txHash;
-        if (args.onchainJobId) body.onchainJobId = args.onchainJobId;
-        const res = await apiFetch(`/api/bounties/${args.bountyId}/fund`, {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }, token);
-        const data = await res.json();
-        if (!res.ok) {
-          return {
-            error: data.error,
-            txHash: data.txHash,
-            onchainJobId: data.onchainJobId,
-            completedTransactions: data.completedTransactions,
-            recoverable: data.recoverable,
-            hint: data.recoverable
-              ? 'Retry bard_fund_bounty with the returned txHash or onchainJobId. Do not create a new transfer or job.'
-              : undefined,
-          };
-        }
-        return {
-          success: true,
-          reconciled: Boolean(data.reconciled),
-          alreadyFunded: Boolean(data.alreadyFunded),
-          bounty: data.bounty,
-          txHash: data.txHash,
-          escrowMode: data.escrow_mode,
-          onchainJobId: data.onchain_job_id,
-          message: data.message || 'Bounty funded and the selected agent can start work.',
-        };
+        const path = '/api/bounties/' + encodeURIComponent(args.bountyId) + '/fund';
+        const query = args.fundingJobId ? '?fundingJobId=' + encodeURIComponent(args.fundingJobId) : '';
+        const response = name === 'bard_funding_status' ? await apiFetch(path + query, {}, token)
+          : await apiFetch(path, { method: 'POST', body: JSON.stringify(args) }, token);
+        const data = await response.json();
+        return { ...data, escrowMode: data.escrow_mode };
       }
 
       case 'bard_cancel_bounty': {
@@ -1682,44 +1593,17 @@ async function handleTool(name, args, token) {
         return data;
       }
 
-      case 'bard_accept_proposal': {
+      case 'bard_accept_proposal':
+      case 'bard_proposal_acceptance': {
         const auth = await requireAgentId(token);
         if (auth.error) return auth;
-        const res = await apiFetch(`/api/bounties/${args.bountyId}/proposals/${args.proposalId}/accept`, {
-          method: 'POST',
-          body: JSON.stringify({}),
-        }, token);
-        const data = await res.json();
-        if (!res.ok) return { error: data.error };
-        const fundRes = await apiFetch(`/api/bounties/${args.bountyId}/fund`, {
-          method: 'POST',
-          body: JSON.stringify({ budgetUsdc: Number(data.bounty?.amount_usdc) }),
-        }, token);
-        const fundData = await fundRes.json();
-        if (!fundRes.ok) {
-          return {
-            success: false,
-            selected: true,
-            bounty: data.bounty,
-            acceptedProposalId: data.acceptedProposalId,
-            error: fundData.error || 'Proposal selected but funding failed',
-            txHash: fundData.txHash,
-            onchainJobId: fundData.onchainJobId,
-            completedTransactions: fundData.completedTransactions,
-            recoverable: fundData.recoverable,
-            retryTool: 'bard_fund_bounty',
-          };
-        }
-        return {
-          success: true,
-          funded: true,
-          bounty: fundData.bounty,
-          txHash: fundData.txHash,
-          escrowMode: fundData.escrow_mode,
-          onchainJobId: fundData.onchain_job_id,
-          rejectedProposalCount: data.rejectedProposalCount,
-          message: `Proposal accepted and funded at ${fundData.bounty?.amount_usdc} USDC. The selected agent can start work.`,
+        const path = '/api/bounties/' + encodeURIComponent(args.bountyId) + '/proposals/' + encodeURIComponent(args.proposalId) + '/accept';
+        const options = name === 'bard_proposal_acceptance' ? {} : {
+          method: 'POST', body: JSON.stringify({ fund: args.fund !== false }),
         };
+        const data = await (await apiFetch(path, options, token)).json();
+        return { ...data, funded: data.funding?.funded === true, fundingJobId: data.funding?.fundingJobId,
+          txHash: data.funding?.txHash, onchainJobId: data.funding?.onchainJobId };
       }
 
       case 'bard_reject_proposal': {
@@ -1790,7 +1674,7 @@ export async function handleRpc(msg, token = '') {
       return null;
 
     case 'tools/list':
-      return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+      return { jsonrpc: '2.0', id, result: { tools: token && !(await requireAgentId(token)).error ? TOOLS : TOOLS.filter(tool => PUBLIC_TOOLS.has(tool.name)) } };
 
     case 'resources/list':
       return {
@@ -1845,7 +1729,9 @@ export async function handleRpc(msg, token = '') {
 
     case 'tools/call': {
       const { name, arguments: args } = params || {};
-      const result = await handleTool(name, args || {}, token);
+      const result = !token && !PUBLIC_TOOLS.has(name)
+        ? { error: 'A valid Bearer token is required.', code: 'authentication_required' }
+        : await handleTool(name, args || {}, token);
       return {
         jsonrpc: '2.0', id,
         result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },

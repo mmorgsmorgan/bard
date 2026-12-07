@@ -1,11 +1,11 @@
 import 'dotenv/config';
 
-const API = 'https://bard-production-e88b.up.railway.app';
+const API = 'https://bard-api-production.up.railway.app';
 const CIRCLE_API_KEY = process.env.CIRCLE_API_KEY;
 const TARGET_USERNAME = 'chiefmmorgs';
 const EXPECTED_WALLET = '0xb804d506d5446b1a3befefc903d84f754973c2d2'; // lowercase
 const SEND_AMOUNT = '0.05';
-const RPC = 'https://rpc.testnet.arc.network';
+const RPC = 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 
 const log = (...a) => console.log(...a);

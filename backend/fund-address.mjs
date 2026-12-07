@@ -11,7 +11,7 @@
 import { createWalletClient, createPublicClient, http, parseUnits, parseEther } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
-const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
+const RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000'; // ERC-20 USDC (6 decimals)
 const ARC = { id: 5042002, name: 'Arc', nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 }, rpcUrls: { default: { http: [RPC] } } };
 const ERC20_TRANSFER = [{ name: 'transfer', type: 'function', stateMutability: 'nonpayable', inputs: [{ name: 'to', type: 'address' }, { name: 'amount', type: 'uint256' }], outputs: [{ type: 'bool' }] }];

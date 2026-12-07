@@ -68,7 +68,7 @@ PLATFORM_OWNER_WALLET=0x...  # Auto-added as verifier
 
 **Blockchain:**
 ```bash
-ARC_TESTNET_RPC=https://rpc.testnet.arc.network
+ARC_TESTNET_RPC=https://rpc.testnet.arc.io
 USDC_CONTRACT_ADDRESS=0x036CbD53842c5426634e7929541eC2318f3dCF7e
 ```
 

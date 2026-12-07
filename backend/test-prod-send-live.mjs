@@ -5,7 +5,7 @@
  * Seeds the sender from the platform wallet (no faucet). Reports pass/fail per form.
  */
 import 'dotenv/config';
-const API = process.env.BARD_API || 'https://bard-production-e88b.up.railway.app';
+const API = process.env.BARD_API || 'https://bard-api-production.up.railway.app';
 const PLATFORM = '0x40363e3Dd3cA46c87bf79cf28DFeDD9ed3092E3f';
 const C = { g:'\x1b[32m', r:'\x1b[31m', c:'\x1b[36m', d:'\x1b[2m', b:'\x1b[1m', x:'\x1b[0m' };
 const die = (m) => { console.error(`${C.r}fatal: ${m}${C.x}`); process.exit(2); };

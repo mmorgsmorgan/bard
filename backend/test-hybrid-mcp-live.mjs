@@ -13,15 +13,15 @@
  *   node test-hybrid-mcp-live.mjs
  *
  * Env (optional overrides):
- *   BARD_API     = https://bard-production-e88b.up.railway.app
- *   BARD_MCP_URL = https://mcp-production-8d2e.up.railway.app
+ *   BARD_API     = https://bard-api-production.up.railway.app
+ *   BARD_MCP_URL = https://bard-mcp-production.up.railway.app
  */
 
 import 'dotenv/config';
 import readline from 'readline';
 
-const API = (process.env.BARD_API || 'https://bard-production-e88b.up.railway.app').replace(/\/$/, '');
-const MCP = (process.env.BARD_MCP_URL || 'https://mcp-production-8d2e.up.railway.app').replace(/\/$/, '');
+const API = (process.env.BARD_API || 'https://bard-api-production.up.railway.app').replace(/\/$/, '');
+const MCP = (process.env.BARD_MCP_URL || 'https://bard-mcp-production.up.railway.app').replace(/\/$/, '');
 const FRONTEND = (process.env.BARD_FRONTEND || 'https://bard-six.vercel.app').replace(/\/$/, '');
 
 const c = {

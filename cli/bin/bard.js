@@ -846,44 +846,6 @@ async function cmdRegisterSelf() {
   console.log();
 }
 
-// Platform-verifier-only diagnostic. Lists provider wallets that have
-// drifted from the agents table on the current backend.
-async function cmdAuditOrphans() {
-  const config = loadConfig();
-  const callerWallet = config.turnkeyAddress || config.wallet;
-  if (!callerWallet) { console.error('✗ No wallet in config. Run: bard auth'); process.exit(1); }
-  console.log(`\n  ── Orphan wallet audit (${getMcpUrl()}) ──\n`);
-  let data;
-  try { data = await mcpCall('bard_audit_orphans'); }
-  catch (err) {
-    console.error(`  ✗ ${err.message}`);
-    console.error(`  (this is a platform-verifier-only MCP tool)`);
-    process.exit(1);
-  }
-  console.log(`  Total agent wallets at provider: ${data.summary.totalAgentWallets}`);
-  console.log(`  Platform wallets:               ${data.summary.platformWallets}`);
-  console.log(`  ✓ OK:        ${data.summary.ok}`);
-  console.log(`  ⚠ Adoptable: ${data.summary.adoptable}`);
-  console.log(`  ✗ Stranded:  ${data.summary.stranded}`);
-  if (data.adoptable?.length > 0) {
-    console.log(`\n  Adoptable rows (paste each line into psql, or use the script):`);
-    for (const a of data.adoptable) {
-      console.log(`  --  ${a.agentName} (${a.agentId}) ↔ ${a.walletName}`);
-      if (a.remediationSql) console.log(`      ${a.remediationSql}`);
-    }
-    console.log(`\n  Or apply all on Railway:`);
-    console.log(`  railway run --service backend node backend/audit-turnkey-orphans.mjs --execute --apply`);
-  }
-  if (data.stranded?.length > 0) {
-    console.log(`\n  Stranded (no agent row — wallet inert, no remediation possible):`);
-    for (const s of data.stranded.slice(0, 5)) {
-      console.log(`  -- ${s.walletName.padEnd(50)} walletId=${s.walletId}`);
-    }
-    if (data.stranded.length > 5) console.log(`  ... and ${data.stranded.length - 5} more`);
-  }
-  console.log();
-}
-
 async function cmdWallet() {
   const config = loadConfig();
   const agentId = config.agentId;
@@ -1022,7 +984,6 @@ function printHelp() {
     bard register-self         Cross-deployment recovery: mirror your JWT
                                claims into the agent table on the current
                                backend. Idempotent. See docs/onboarding-recovery.md
-    bard audit-orphans         (Platform verifier only) Report provider
                                wallets that drifted from the agents table.
                                Prints the reconciliation SQL.
 
@@ -1081,6 +1042,5 @@ switch (cmd) {
   case 'mcp-config': await cmdMcpConfig(); break;
   case 'register-self': await cmdRegisterSelf(); break;
   case 'use': await cmdUse(arg); break;
-  case 'audit-orphans': await cmdAuditOrphans(); break;
   case 'help': case '--help': case '-h': default: printHelp(); break;
 }

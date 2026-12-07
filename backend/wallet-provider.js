@@ -22,16 +22,8 @@
 
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from 'crypto';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
-import { createWalletClient, http } from 'viem';
-
-const ARC_RPC = process.env.ARC_TESTNET_RPC || 'https://rpc.testnet.arc.network';
-export const ARC_CHAIN = {
-  id: 5042002,
-  name: 'Arc Testnet',
-  nativeCurrency: { name: 'USD Coin', symbol: 'USDC', decimals: 18 },
-  rpcUrls: { default: { http: [ARC_RPC] } },
-  blockExplorers: { default: { name: 'ArcScan', url: 'https://testnet.arcscan.app' } },
-};
+import { createArcWalletClient } from './arc-rpc.js';
+export { ARC_CHAIN } from './arc-rpc.js';
 
 // ──────────────────────────────────────────────
 //  AES-256-GCM envelope encryption (per-record salt + scrypt DEK)
@@ -150,7 +142,7 @@ class LocalWalletProvider {
   /** viem walletClient bound to the agent's account — same shape Turnkey returns. */
   async getSigner(address) {
     const account = await this.getAccount(address);
-    return createWalletClient({ account, chain: ARC_CHAIN, transport: http(ARC_RPC) });
+    return createArcWalletClient(account);
   }
 
   async signMessage(address, message) {
@@ -203,7 +195,7 @@ class TurnkeyWalletProvider {
     const key = address.toLowerCase();
     if (this._walletClients.has(key)) return this._walletClients.get(key);
     const account = await this.getAccount(address);
-    const wc = createWalletClient({ account, chain: ARC_CHAIN, transport: http(ARC_RPC) });
+    const wc = createArcWalletClient(account);
     this._walletClients.set(key, wc);
     return wc;
   }

@@ -14,4 +14,4 @@ remappings = [
 ]
 
 [rpc_endpoints]
-arc_testnet = "https://rpc.testnet.arc.network"
+arc_testnet = "https://rpc.testnet.arc.io"

@@ -1,5 +1,5 @@
-const API = 'https://bard-production-e88b.up.railway.app';
-const RPC = 'https://rpc.testnet.arc.network';
+const API = 'https://bard-api-production.up.railway.app';
+const RPC = 'https://rpc.testnet.arc.io';
 const USDC = '0x3600000000000000000000000000000000000000';
 const AGENT_ID = 'agent-1781452740433-bgvjqw';
 const SENDER_WALLET = '0xB9b00532653e1D634f1cB141f748030a62dC23e6';

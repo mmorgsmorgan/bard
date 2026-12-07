@@ -10,38 +10,9 @@
 
 import { Turnkey } from '@turnkey/sdk-server';
 import { createAccount } from '@turnkey/viem';
-import { encodeFunctionData } from 'viem';
-import { withMemo, MemoIds } from './arc-memo.js';
 import { registryEnabled, pendingPolicy, enrollAgentPolicy } from './vcr-registry.js';
 
-// ── Arc Testnet Chain Definition ──
-// Arc uses stablecoins (USDC) as gas, not ETH.
-// Exported so server.js can reuse a single source instead of redefining it.
-export const arcTestnet = {
-  id: 5042002,
-  name: 'Arc Testnet',
-  nativeCurrency: { name: 'USD Coin', symbol: 'USDC', decimals: 18 },
-  rpcUrls: {
-    default: { http: ['https://rpc.testnet.arc.network'] },
-  },
-  blockExplorers: {
-    default: { name: 'ArcScan', url: 'https://testnet.arcscan.app' },
-  },
-};
-
-// ── ERC-8004 Contract Addresses ──
-const IDENTITY_REGISTRY = '0x8004A818BFB912233c491871b3d84c89A494BD9e';
-
-// Minimal ABI for register(string)
-const IDENTITY_REGISTRY_ABI = [
-  {
-    name: 'register',
-    type: 'function',
-    stateMutability: 'nonpayable',
-    inputs: [{ name: 'metadataURI', type: 'string' }],
-    outputs: [],
-  },
-];
+export { ARC_CHAIN as arcTestnet } from './arc-rpc.js';
 
 // ── Turnkey Client ──
 let turnkeyClient = null;
@@ -184,55 +155,6 @@ export async function getOrCreateAgentWallet(db, agentId, agentName) {
   // Network enrollment happens after the durable wallet binding commits. An
   // outage leaves a recoverable pending policy, not an orphan wallet/key.
   return { ...wallet, policy: await enrollAgentPolicy(db,agentId,wallet.address) };
-}
-
-/**
- * Sign and send an ERC-8004 IdentityRegistry.register(metadataURI) transaction.
- * Returns { txHash, address } or throws.
- */
-export async function mintERC8004Identity(db, agentId, agentName, metadataURI) {
-  const tk = getTurnkey();
-  if (!tk) throw new Error('Turnkey not configured. Set TURNKEY_ORGANIZATION_ID, TURNKEY_API_PRIVATE_KEY, TURNKEY_API_PUBLIC_KEY in .env');
-
-  // Get or create wallet
-  const wallet = await getOrCreateAgentWallet(db, agentId, agentName);
-  if (!wallet) throw new Error('Failed to create Turnkey wallet for agent');
-
-  // Encode the register(metadataURI) call
-  const data = encodeFunctionData({
-    abi: IDENTITY_REGISTRY_ABI,
-    functionName: 'register',
-    args: [metadataURI],
-  });
-
-  // Wrap with Arc Memo so the mint carries reconciliation context (agentId
-  // + agentName + metadataURI) indexable by topic. The Memo contract uses
-  // the CallFrom precompile to preserve the agent's wallet as msg.sender,
-  // so the registry still records the correct owner.
-  const wrapped = withMemo(
-    { to: IDENTITY_REGISTRY, data },
-    {
-      memoId: MemoIds.IdentityMint,
-      memoData: {
-        agentId,
-        agentName,
-        agentWallet: wallet.address,
-        metadataURI,
-      },
-    },
-  );
-
-  // Send the transaction
-  const { sendAs } = await import('./escrow-service.js');
-  const { txHash } = await sendAs(wallet.address,wrapped,'identity-mint');
-
-  console.log(`  ERC-8004 mint tx sent by agent ${agentName} [memo:identity]: ${txHash}`);
-
-  return {
-    txHash,
-    address: wallet.address,
-    explorer: `https://explorer.testnet.arc.network/tx/${txHash}`,
-  };
 }
 
 /**

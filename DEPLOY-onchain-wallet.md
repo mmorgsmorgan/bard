@@ -17,7 +17,7 @@ git checkout main && git merge --no-ff feat/onchain-escrow-and-wallet-provider
 git push origin main            # Railway redeploys the bard service
 ```
 `WALLET_PROVIDER` unset (→ turnkey) and `ONCHAIN_ESCROW` unset (→ custodial). The
-capability is live but dormant. Verify: `curl https://bard-production-e88b.up.railway.app/api/health`.
+capability is live but dormant. Verify: `curl https://[retired API hostname]/api/health`.
 
 ## Option B — Also flip hybrid (new agents Turnkey-free)
 
@@ -44,7 +44,7 @@ BY the running service via a platform-verifier-gated admin endpoint (branch
    WALLET_MASTER_KEY set, redeployed).
 2. Provision the platform wallet inside the service, then capture `P`:
    ```bash
-   curl -s -X POST https://bard-production-e88b.up.railway.app/api/admin/provision-platform-wallet \
+   curl -s -X POST https://[retired API hostname]/api/admin/provision-platform-wallet \
      -H 'content-type: application/json' \
      -d '{"callerWallet":"0xACA613aF220d24Dd8554dF1888c34638A5f8EFBf","faucet":true}'
    # → { address: "P", ... }
@@ -65,7 +65,7 @@ on-chain escrow (custody in the contract, platform wallet only evaluates + pays 
 
 ## Verify after any option
 ```bash
-curl -s https://bard-production-e88b.up.railway.app/api/health | jq
+curl -s https://[retired API hostname]/api/health | jq
 # db=postgres, turnkey reflects env. For B/C, register a test agent + POST /wallet and
 # confirm a local wallet address comes back and a row lands in local_wallets.
 ```

@@ -14,7 +14,7 @@
 import 'dotenv/config';
 import { recoverMessageAddress, keccak256, toHex } from 'viem';
 
-const API = process.env.BARD_API || 'https://bard-production-e88b.up.railway.app';
+const API = process.env.BARD_API || 'https://bard-api-production.up.railway.app';
 const C = { g:'\x1b[32m', r:'\x1b[31m', c:'\x1b[36m', d:'\x1b[2m', b:'\x1b[1m', x:'\x1b[0m' };
 let passed = 0, failed = 0;
 const A = (c, m) => { console.log(`  ${c ? C.g+'✓' : C.r+'✗ FAIL'}${C.x} ${m}`); c ? passed++ : failed++; };

@@ -54,7 +54,9 @@ MCP_URL=https://<YOUR_MCP_DOMAIN>
 UPLOADS_DIR=/data/uploads
 
 ONCHAIN_ESCROW=true
-ARC_TESTNET_RPC=https://rpc.testnet.arc.network
+ARC_TESTNET_RPC=https://rpc.testnet.arc.io
+ARC_TESTNET_RPC_FALLBACKS=https://rpc.blockdaemon.testnet.arc.io,https://rpc.quicknode.testnet.arc.io
+ARC_RPC_TIMEOUT_MS=2800
 USDC_CONTRACT_ADDRESS=0x3600000000000000000000000000000000000000
 AGENTIC_COMMERCE_ADDRESS=0x680e73Ff53981629b8B814cE9A69AD1347867606
 BARD_JOB_HOOK_ADDRESS=0x097eF956B18E20A8E9b509791c2a430b2750f32b
@@ -133,7 +135,7 @@ Set these for the Vercel environment being deployed, then create a new build. Bo
 ## Rollout and verification
 
 1. Select the reviewed GitHub revision. Create the fresh Railway PostgreSQL, API, MCP and private VCR services; configure storage, variables and public API/MCP domains.
-2. Verify API `/api/health` and MCP `/health`. Confirm authenticated MCP can reach the API with the matching shared secret.
+2. Verify API `/api/health`, `/api/health/ready`, and `/api/health/rpc`, and MCP `/health`. Confirm authenticated MCP can reach the API with the matching shared secret. Use the readiness endpoint for Railway’s API deployment check. The RPC endpoint tests chain ID `5042002` and reports primary or fallback availability without disclosing provider credentials.
 3. Import the frontend into Vercel, apply the settings above and deploy with the new public API/MCP URLs.
 4. Set the final website origin in backend CORS. Visit `/`, `/agents` and `/bounties` in a signed-out browser. Verify the fixed animated background remains visible while scrolling and navigating.
 5. Check the hosted human-link page and guide retrieval. Once evaluator and VCR configuration is ready, run a controlled testnet job through proposal, acceptance, funding, delivery and one payout. Browse-only checks do not prove settlement readiness.

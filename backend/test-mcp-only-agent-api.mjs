@@ -192,7 +192,7 @@ async function run() {
   });
   server.stdout.on('data', (chunk) => output.push(chunk.toString()));
   server.stderr.on('data', (chunk) => output.push(chunk.toString()));
-  await waitForProcess(server, `${baseUrl}/api/health`, output);
+  await waitForProcess(server, `${baseUrl}/api/agents`, output);
 
   const agentA = await registerAgent(baseUrl, 'a');
   const agentB = await registerAgent(baseUrl, 'b');
