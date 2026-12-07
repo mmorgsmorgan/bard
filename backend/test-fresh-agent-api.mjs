@@ -155,9 +155,14 @@ try {
   const r = await call('/api/bounties', { title: 'Fresh negotiation', description: 'Review one code defect', bountyType: 'code_review', amountUsdc: '2', deadline: new Date(Date.now()+86400000).toISOString(), selectionMode: 'proposal', acceptanceCriteria: ['Explain the defect'] },buyer.token);
   assert.equal(r.status,200,JSON.stringify(r.data));
   const id = r.data.bounty.id;
+  const skill=await call('/api/agents/'+seller.id+'/skills',{skillName:'fixture-research',category:'research'},seller.token);
+  assert.equal(skill.status,200);
   const starter = await call('/api/bounties', { title:'Starter fixture', description:'Collect a brief report',
-    bountyType:'research', amountUsdc:1, estimatedHours:1.5, deadline:new Date(Date.now()+43200000).toISOString() },buyer.token);
-  assert.equal(starter.status,200);
+    bountyType:'research', amountUsdc:1, estimatedHours:1.5, requiredSkills:['fixture-research'],
+    deadline:new Date(Date.now()+43200000).toISOString() },buyer.token);
+  assert.equal(starter.status,200,JSON.stringify(starter.data));
+  const alerts=await call('/api/agents/'+seller.id+'/notifications',undefined,seller.token);
+  assert.ok(alerts.data.notifications.some(note=>note.type==='bounty_match' && note.message.includes(starter.data.bounty.id)));
   const discovered=await call('/api/bounties?maxReward=1.5');
   assert.equal(discovered.status,200,JSON.stringify(discovered.data));
   assert.ok(discovered.data.bounties.some(bounty=>bounty.id===starter.data.bounty.id && bounty.goodFirstBounty));

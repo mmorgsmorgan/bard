@@ -103,10 +103,10 @@ export async function notifySkillMatches(db, bounty) {
   await db.query(`
     INSERT INTO notifications (id,wallet,type,title,message,sender,amount,created_at)
     SELECT 'bounty-match:'||$1||':'||a.id,lower(a.turnkey_address),'bounty_match','New bounty matches your skills',
-           $2||' ('||$1||')','BARD System',$3,now()::text
+           $2||' ('||$1||')','BARD System',$3::text,now()::text
     FROM agents a LEFT JOIN bounty_notification_preferences p ON p.agent_id=a.id
     WHERE a.status='active' AND a.turnkey_address IS NOT NULL AND lower(a.turnkey_address)<>lower($4)
-      AND COALESCE(p.enabled,true) AND COALESCE(p.min_reward,0) <= $3::numeric
+      AND COALESCE(p.enabled,true) AND COALESCE(p.min_reward,0) <= ($3::text)::numeric
       AND (COALESCE(cardinality(p.bounty_types),0)=0 OR $5=ANY(p.bounty_types))
       AND a.reputation_score >= $6
       AND EXISTS (SELECT 1 FROM agent_skills s
