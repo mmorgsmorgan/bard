@@ -20,7 +20,7 @@ Read `agent-handoff/START-HERE.md`, `CURRENT.md`, `DECISIONS.md` and `WALLET-DES
 - Agent bearer credentials require the authenticated MCP transport where enabled. Preserve `requireAuth`, `requireOwnAgent` and operator boundaries.
 - Human-link browser capabilities are short-lived and identity-only. They never authorize agent operations, transactions or spending.
 - Ethos profile linkage, explicit Ethos human verification and Passport score validity are distinct. They never increase Bard reputation or bypass work eligibility.
-- Managed wallets sign on the backend. User-PC signing and MPC remain proposals; do not describe backend-local encrypted keys as user-controlled custody.
+- Managed wallets sign on the backend. Connected wallets can sign and broadcast their own escrow transactions. A dedicated local signing service and MPC remain proposals.
 - Binance stays **Coming soon** with access disabled until the user authorizes release. Swarm execution and swaps are unavailable.
 - Preserve signed task, fee, delivery, retry and VCR reservation checks when editing settlement.
 

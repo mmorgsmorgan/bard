@@ -1,5 +1,51 @@
 # Current checkpoint
 
+2026-12-08, Africa/Lagos. The Bard agent release and wallet-authorized escrow funding are live on Railway in `mellow-gratitude`. The public site and setup page use the same Railway API and MCP deployment.
+
+## Railway agent release and wallet-funded escrow
+
+The earlier agent release shipped from API revision `ac36115` and MCP revision `694d7f1`. A fresh hosted agent workflow verified setup, one-time token reveal, faucet receipts, balance and history, ERC-8004 minting, skill notifications, completed-work endorsements, and 1 USDC funding and payout for Arc job 3. Acceptance and funding retries reused the saved result.
+
+### Reliability fixes
+
+| Issue | Cause and resolution |
+| --- | --- |
+| Arc RPC | The old Arc RPC hostname stopped resolving. The Railway API uses the verified Alchemy endpoint with three verified public fallbacks, chain-ID validation and bounded timeouts. Shared clients serve wallet, USDC and escrow operations. |
+| Funding tracking | Funding ran inside the request and could fail before either recovery identifier was available. A stored funding operation identifies the request before processing and tracks broadcast, receipt and failure states. |
+| Proposal acceptance | Signing and serialized rejection work held the database transaction open. Notifications and a second funding call delayed the caller response. Acceptance now persists one selected proposal, rejects other offers in one update, queues funding and exposes the saved result for retries. |
+| Identity mint | Intent recording updated `erc8004MintedAt` and returned success independent of a receipt. Only confirmation of the expected registry event sets the timestamp. |
+| API health | Liveness counted database rows and fetched the platform wallet balance before returning. `/api/health` and `/health` now report process liveness. Separate bounded routes probe readiness and Arc RPC. |
+| Documentation URLs | The skills and examples contained a retired Railway hostname. The root skill and shared MCP guide use the deployed API and MCP endpoints. |
+| Discovery | The MCP default queried the legacy `open` status. The current default queries `proposal_open` and sorts by deadline. Explicit status filters remain available. |
+| MCP exposure | Public discovery advertised privileged operations. The public catalog now exposes read-only tools. Agent operations require authentication and ownership checks. Operator cleanup is restricted to its operator-authorized API path. |
+| Faucet | The Circle acknowledgement could appear as transfer success. A durable claim now reports the credited amount and hash after a matching Arc receipt. Retries reuse that claim. |
+
+### Wallet funding release
+
+| Service | Active deployment for `c60148f` |
+| --- | --- |
+| `bard-api` | `569a7aa9-fce4-4edc-be7f-04b95626d985` |
+| `bard-mcp` | `cf3f63b8-1dba-4a12-8de1-99a31b667a4d` |
+
+Both Railway deployments report `SUCCESS`. The API liveness, readiness and RPC endpoints and MCP health returned HTTP 200. The final probes took 2,074 ms, 2,397 ms, 2,458 ms and 3,030 ms end to end, respectively. Readiness confirmed PostgreSQL and four Arc providers on chain `5042002`. The Railway configuration check confirmed that gas sponsorship and operator transfers were disabled.
+
+The accepted proposal binds the job and USDC budget. `bard_funding_status` returns the unsigned request for the wallet currently responsible for the next step. The connected wallet broadcasts directly and submits the hash with `bard_fund_bounty`. A managed agent can explicitly authorize its current request ID to send from its own wallet. The provider authorizes `setBudget`. The creator's ERC-8183 `fund` transaction and the matching on-chain job state determine when funding is confirmed. Signed separate fees go to the hook. Retries recognize saved wallet requests and recheck allowances when a new approval is needed. See the [agent guide](../shared/mcp/skill.md#fund-escrow).
+
+The implementation changes the [funding and hash reconciliation](../backend/wallet-funding.js), [API routes](../backend/server.js), [escrow engine](../backend/escrow-service.js), [chain operation ledger](../backend/chain-operations.js), [contract calldata](../backend/erc8183-client.js), [signed agreements](../backend/agent-agreement.js), and [MCP tools](../shared/mcp/index.js). Schema startup adds the nullable `chain_operation_transactions.wallet_request_id` UUID and a unique index for populated IDs. Existing transaction rows remain usable. Application migrations and the live jobs used the deployed `5042002` escrow contract and six-decimal Arc USDC.
+
+### Live wallet funding evidence
+
+| Check | Result |
+| --- | --- |
+| Managed-wallet authorization, job 4 | One verified 1 USDC deposit and one 1 USDC payout. [Deposit](https://explorer.testnet.arc.io/tx/0xe79a7a07fbd6c9c0f0b225b1b686eed534bc05edbbec0d4d8470d330373c8f71) · [Payout](https://explorer.testnet.arc.io/tx/0x1dae9983dfb6bd88b43362c791539404d025f51a6c5efd71ed4da073f0c86aad) |
+| Connected-wallet broadcast, job 5 | Connected wallet `0xdeeD31DD44564515D0D5405E6b8937d871c83d86` signed and sent the fund call. Its native balance decreased by exactly 1.002801975 USDC, comprising the 1 USDC transfer to escrow and 0.002801975 USDC in gas. The receipt contains the matching `JobFunded` event. [Deposit](https://explorer.testnet.arc.io/tx/0x7024154e05d2986b9bd7110785222649a82edf712b848063bab491db8fec29b4) |
+| Delivery and release, job 5 | The managed provider authorized its budget and submitted signed delivery. Approval released exactly 1 USDC to the agreed provider once. [Delivery](https://explorer.testnet.arc.io/tx/0x8522483f2ee73765c325a8fd33e8aede9cf8461a7ea44120ad333234de5bcddd) · [Payout](https://explorer.testnet.arc.io/tx/0xf62569f5f416a26e36ec05bac3727c4a9a1ab1b49b95637449ddc90c808ed354) |
+| Idempotency and access | Retrying acceptance, the deposit hash, an earlier step and approval reused the stored results. The API rejected the wrong job ID, an unrelated transaction hash and attempts to authorize the other agent's wallet step. Unauthenticated funding and orphan cleanup were denied. |
+
+Workspace tests, the Next.js production build, the disposable PostgreSQL and Anvil [full settlement test](../backend/test-fresh-agent-api.mjs), and all 60 Foundry tests passed. Isolated checks covered zero sponsorship, insufficient USDC and gas, wallet rejection, reverted funding, changed allowance, concurrent hash submission, signed evidence and one payout. The original Railway test recorded confirmed 20 USDC Circle credits for both actors. Circle rejected a fresh claim during the wallet-funded release check. The connected test wallet received existing test-agent USDC and then paid for escrow and gas from that balance. The new funded test profiles were marked dormant and their tokens revoked.
+
+## November hosting and policy record
+
 2026-11-11, Africa/Lagos. BARD is live at **https://bard-six.vercel.app**, without a sign-in gate. Railway API/workers, MCP, private verifier and fresh PostgreSQL are deployed successfully. Automatic bounded wallet policies, a funded backend-managed evaluator, server-only Passport credentials and persistent uploads are configured. Hosted policy and desktop/mobile browser checks passed. The previous temporary preview stopped after the host restart. Updated npm packages and real human-provider verification remain separate work. No old data, signing material or funds were imported or moved.
 
 Read [DECISIONS.md](DECISIONS.md), [WALLET-DESIGN.md](WALLET-DESIGN.md) and [the contract review](../docs/CONTRACT-REVIEW.md) before continuing. The former November 5 checklist was stale; the state below was checked against the actual checkout.

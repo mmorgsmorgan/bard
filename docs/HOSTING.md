@@ -11,7 +11,7 @@ The server workspaces and `.nvmrc` pin Node **24.x**, which is supported by both
 | Service | Provider | Root directory | Configuration | Start / health |
 | --- | --- | --- | --- | --- |
 | Website | Vercel | `frontend` | `frontend/vercel.json`, Next.js preset, Node 24 | Managed by Vercel |
-| API and workers | Railway | `/` | Service settings, Railpack | `node backend/server.js`, `/api/health` |
+| API and workers | Railway | `/` | Service settings, Railpack | `node backend/server.js`, `/api/health/ready` |
 | Hosted MCP | Railway | `/` | Service settings, Railpack | `node mcp-server/server.js`, `/health` |
 | Private VCR verifier | Railway | `/` | Service settings, Railpack | `node vcr-service/server.js`, `/health` |
 | Database | Railway | Managed PostgreSQL service | Fresh database, retained storage and backups | Private connection from API |
