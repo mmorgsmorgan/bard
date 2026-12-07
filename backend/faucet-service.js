@@ -7,6 +7,10 @@ import { createOperation, operationError, operationStatus, updateOperation } fro
 const pending = ['created', 'processing', 'pending', 'broadcast', 'reconciliation_required'];
 const faucetSenders = new Set((process.env.CIRCLE_ARC_FAUCET_SENDERS ?? '0x83830afa8726721db6a38ed47b0935e30d926e06')
   .split(',').map(address => address.trim().toLowerCase()).filter(address => isAddress(address, { strict: false })));
+// Circle acknowledges a request with HTTP 204 and uses multiple senders. Match
+// its standard Arc drip against a new, independently verified transfer when
+// it does not give us a hash. The receipt remains the source of the amount.
+const standardNativeDrip = 20_000_000_000_000_000_000n;
 
 export async function requestFaucetClaim(db, agent, wallet, key) {
   await db.query('BEGIN');
@@ -39,6 +43,7 @@ export function describeFaucet(op) {
     tokenContract: ARC_USDC,
     walletAddress: op.subject_id,
     amountCredited: op.result.amount ?? null,
+    attribution: op.result.attribution ?? null,
     explorer: op.tx_hash ? ARC_EXPLORER + '/tx/' + op.tx_hash : null,
   };
 }
@@ -56,6 +61,13 @@ export function faucetCredit(tx, receipt, wallet, minBlock, knownSenders = fauce
   });
   const value = credits.reduce((total, amount) => total + amount, 0n);
   return value > 0n ? formatUnits(value, 6) : null;
+}
+
+export function matchAcknowledgedDrip(items, wallet, minBlock) {
+  const matching = items.filter(item => item.to?.hash?.toLowerCase() === wallet &&
+    item.block_number != null && BigInt(item.block_number) >= minBlock &&
+    BigInt(item.block_number) <= minBlock + 2400n && item.value === String(standardNativeDrip) && item.raw_input === '0x');
+  return matching.length === 1 ? matching[0].hash : null;
 }
 
 export async function processFaucet(db, operation) {
@@ -93,9 +105,14 @@ export async function processFaucet(db, operation) {
 
   const minBlock = BigInt(details.startBlock);
   let candidates;
+  let inferredHash;
   try {
     const indexed = await indexedTransactions(operation.subject_id, { limit: 50, minBlock });
     candidates = new Set([details.providerHash, ...indexed.filter(item => faucetSenders.has(item.from?.hash?.toLowerCase())).map(item => item.hash)].filter(Boolean));
+    if (!candidates.size && details.providerAccepted) {
+      inferredHash = matchAcknowledgedDrip(indexed, operation.subject_id, minBlock);
+      if (inferredHash) candidates.add(inferredHash);
+    }
   } catch {
     candidates = new Set(details.providerHash ? [details.providerHash] : []);
   }
@@ -107,11 +124,19 @@ export async function processFaucet(db, operation) {
       if (error.name === 'TransactionNotFoundError') return null;
       throw error;
     });
-    const amount = faucetCredit(tx, receipt, operation.subject_id, minBlock);
+    const inferred = hash === inferredHash;
+    const attributedSender = tx && (hash === details.providerHash ||
+      (inferred && tx.to?.toLowerCase() === operation.subject_id && tx.input === '0x' && tx.value === standardNativeDrip &&
+       receipt && receipt.blockNumber <= minBlock + 2400n));
+    const senders = attributedSender ? new Set([tx.from.toLowerCase()]) : faucetSenders;
+    const amount = faucetCredit(tx, receipt, operation.subject_id, minBlock, senders);
     if (amount) {
       const block = await arcPublicClient.getBlock({ blockNumber: receipt.blockNumber });
       await updateOperation(db, operation.id, {
-        status: 'confirmed', txHash: hash, result: { amount },
+        status: 'confirmed', txHash: hash, result: {
+          amount, attribution: inferred ? 'circle_acknowledgment_and_matching_arc_transfer'
+            : hash === details.providerHash ? 'circle_transaction_hash' : 'verified_faucet_sender',
+        },
         broadcastAt: new Date(), confirmedAt: new Date(Number(block.timestamp) * 1000),
       });
       return;

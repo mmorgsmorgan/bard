@@ -5,7 +5,7 @@ import express from 'express';
 import { createPublicClient, encodeAbiParameters, encodeEventTopics, parseAbi, parseAbiItem } from 'viem';
 import { ARC_CHAIN, ARC_CHAIN_ID, arcRpcUnavailable, createArcRpc } from './arc-rpc.js';
 import { mountHealthRoutes } from './api-health.js';
-import { faucetCredit } from './faucet-service.js';
+import { faucetCredit, matchAcknowledgedDrip } from './faucet-service.js';
 import { verifyRegistration } from './identity-service.js';
 import { publicBounty, reviewThreshold } from './agent-market.js';
 import { handleRpc } from '../shared/mcp/index.js';
@@ -71,6 +71,14 @@ test('credited faucet amount requires the right sender, wallet, block and succes
   assert.equal(faucetCredit(tx,receipt,wallet,41n,senders),null);
   assert.equal(faucetCredit(tx,{...receipt,status:'reverted'},wallet,39n,senders),null);
   assert.equal(faucetCredit(tx,receipt,other,39n,senders),null);
+});
+
+test('an acknowledged Circle claim can reconcile one standard Arc drip from a rotated sender', () => {
+  const item={hash, to:{hash:wallet}, value:'20000000000000000000', raw_input:'0x', block_number:45};
+  assert.equal(matchAcknowledgedDrip([item],wallet,40n),hash);
+  assert.equal(matchAcknowledgedDrip([item,{...item,hash:'0x'+'ff'.repeat(32)}],wallet,40n),null);
+  assert.equal(matchAcknowledgedDrip([item],wallet,50n),null);
+  assert.equal(matchAcknowledgedDrip([{...item,value:'19'}],wallet,40n),null);
 });
 
 test('identity confirmation requires the expected registry event, URI and owner', () => {
