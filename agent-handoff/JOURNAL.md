@@ -229,3 +229,7 @@ Two fresh hosted bounties paid exactly 1 USDC each. Job 4 exercised explicit man
 ## 2026-12-08 — Legacy escrow and identity recovery
 
 Investigate the existing Railway bounty, Arc job 2 and registration receipts. Add idempotent recovery for accepted bounties, wallet gas diagnostics and explicit authorization. Use isolated settlement tests before the Railway rollout.
+
+Deployed `d16625e` to Railway API and MCP. Reused partially configured Arc test job 6 across deployment and verified its 1 USDC deposit and payout, stable request ID, and original setup receipts. Confirmed the test agent's earlier ERC-8004 intent only after explicit authorization and a verified registry receipt. Workspace, build, database, restart, settlement and Foundry suites passed.
+
+The affected bounty still returns HTTP 404. Railway lists zero PostgreSQL backups and returned no point-in-time restore estimate for the checked timestamp. Arc job 2 is open with its original provider and zero budget. The provider has zero native gas balance. Recovery requires the original bounty and signed proposal records and the provider's wallet authorization after funding its gas balance. See the [current checkpoint](CURRENT.md#2026-12-08-legacy-escrow-and-identity-recovery) for receipts, request IDs, deployment IDs and blockers.

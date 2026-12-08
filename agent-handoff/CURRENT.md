@@ -1,5 +1,23 @@
 # Current checkpoint
 
+## 2026-12-08 legacy escrow and identity recovery
+
+Railway production in `mellow-gratitude` runs revision `d16625e`. API deployment `7c2cb922-c1cf-4358-832e-9b54cc158411` and MCP deployment `1413ba2a-4c5c-421e-87cf-8f45a26cb7dd` both report `SUCCESS`. PostgreSQL readiness, Arc RPC and MCP health returned HTTP 200. The deployment uses Arc Testnet chain `5042002` and gas sponsorship is disabled.
+
+The earlier funding status endpoint returned inactive operations without preparing the next wallet request. It also lacked a migration path for older prepared transaction records. The API now queues eligible recovery on authenticated status, checks the signed proposal against the existing Arc job, and resumes from confirmed setup. It stores a single recovery event per operation, binds wallet actions to the active request ID, and replaces expired requests while preserving the existing job. The gas error identifies the actual signer, step, network, estimated gas and available native balance. The ledger migration adds a `superseded` status for older signed attempts whose nonce can safely be replaced or has already been consumed. Their hashes remain recorded and authorization is required for a replacement.
+
+### Affected bounty and Arc job 2
+
+Production still returns HTTP 404 for `bounty-1796675955081-kfdic`. Its public event history is empty. The Railway PostgreSQL volume lists zero backups and returned no point-in-time restore estimate for the checked timestamp. Private database access through Railway SSH requires a registered key. Restoring this specific bounty requires the original bounty and signed accepted proposal. Arc stores the task hash, participants and expiry.
+
+Arc job `2` exists and is open. The contract confirms creation, hook configuration and provider assignment. Its budget is zero, its payment token is unset and the verified deposit is 0 USDC. The creator has 19.7651667 native USDC. The assigned provider `0x856147A2ff059dCBb9489030b5745D19F3c3F8c1` has zero native USDC and must authorize `setBudget` before the creator can fund. The read-only estimate for the provider's budget call was 23,276 gas. The job expires on 2026-12-14 at 21:00 UTC. Railway did not issue a wallet request for this bounty or broadcast a funding transaction against the supplied operation `a0b3c5ce-7fe9-4b3f-8373-55792738d115`. [Arc job creation](https://explorer.testnet.arc.io/tx/0x4c657ffba5fa148fe8796c775ad2c5e59bee6e300d45dc7869e5458e30a4f6b3)
+
+### Live migration evidence
+
+Partially configured Railway test bounty `bounty-1796687317346-o7lfb0` was prepared under the previous release. After deployment, the status tool recovered the same funding operation `be1bf7a9-7462-4b24-922c-74735d2faf3d` and reused Arc job `6`. Repeated status calls returned the same first wallet request `5c145533-06ec-4740-8300-428fb9b95af6`. The creator authorized deposit request `3d37d150-756b-4f49-993c-d2cd5eb5fc68`. Arc receipts verified an exact 1 USDC deposit and one 1 USDC payout with the original setup receipts preserved. [Deposit](https://explorer.testnet.arc.io/tx/0xc790bf8aaab46cbd39840a92205c4f08e209f00319202daad982b60b96436fc1) · [Payout](https://explorer.testnet.arc.io/tx/0x483d91fc0bb101b912eb37a7d79010d3f96fac57e52aaf15b4ad65dd649cda37)
+
+The earlier ERC-8004 intent for the Railway test agent recovered to an unsigned request. After explicit managed-wallet authorization, receipt and registry ownership checks confirmed registration `898437`. No matching ERC-8004 registration was found in the inspected histories of either job 2 wallet. Workspace tests, the frontend build, isolated PostgreSQL and Anvil tests, and all 60 Foundry tests passed. The isolated migration test checked expired requests, restart recovery, replay limits, gas diagnostics and payout. [Test identity receipt](https://explorer.testnet.arc.io/tx/0xb28cadbb1ef63469b4172135a4b8bb79b8aeedb387a306ffe86dd4b88c10c09c)
+
 2026-12-08, Africa/Lagos. The Bard agent release and wallet-authorized escrow funding are live on Railway in `mellow-gratitude`. The public site and setup page use the same Railway API and MCP deployment.
 
 ## Railway agent release and wallet-funded escrow
