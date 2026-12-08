@@ -13,7 +13,7 @@ import {
   buildRejectCalldata, buildClaimRefundCalldata, buildRefundFeeCalldata,
   getJob as readJob, getFeeMeta as readFeeMeta,
 } from './erc8183-client.js';
-import { createArcWalletClient, getArcReceipt } from './arc-rpc.js';
+import { ARC_CHAIN_ID, arcRpcUnavailable, createArcWalletClient, getArcReceipt } from './arc-rpc.js';
 import { assertSignerAvailable, broadcastTrackedStep, confirmTrackedStep, prepareTrackedStep, readStep } from './chain-operations.js';
 import { registryEnabled, withActiveWallet } from './vcr-registry.js';
 import { reserveSpend } from './vcr-spending.js';
@@ -209,8 +209,8 @@ export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', opt
   return withArcTransactionPacing(() => withWalletQueue(signer, async () => {
     const track = options.track;
     const latest = track && await readStep(track.db, track.id, track.step);
-    const previous = track?.walletRequestId && latest?.status === 'confirmed' &&
-      latest.wallet_request_id !== track.walletRequestId ? null : latest;
+    const previous = latest?.status === 'superseded' || (track?.walletRequestId && latest?.status === 'confirmed' &&
+      latest.wallet_request_id !== track.walletRequestId) ? null : latest;
     if (previous && previous.status !== 'reverted') {
       const result = await confirmTrackedStep(track.db, track, previous, await getArcReceipt(previous.hash));
       if (result) return result;
@@ -236,7 +236,7 @@ export async function sendAs(signer, { to, data, value = 0n }, label = 'tx', opt
         if (current?.policy_hash !== expectedPolicy.policyHash) throw new Error('VCR policy changed during escrow funding. Retry funding to reauthorize.');
       }
       const gasFunding = options.selfPaid
-        ? await estimateSelfPaidGas(signer, { to,data,value }, { requiredUsdc: options.requiredUsdc })
+        ? await estimateSelfPaidGas(signer, { to,data,value }, { requiredUsdc: options.requiredUsdc, step:label })
         : await ensureGasForTransaction(signer, { to, data, value }, { label });
       if (track) {
         const prepared = await prepareTrackedStep(track.db, track, wc.account, { to, data, value }, gasFunding);
@@ -323,28 +323,43 @@ async function estimateTransactionFunding(address, { to, data, value = 0n }, lab
   };
 }
 
-export async function estimateSelfPaidGas(address, tx, { requiredUsdc = 0n } = {}) {
-  if (requiredUsdc > 0n && await usdcBalance(address) < requiredUsdc) {
+export async function estimateSelfPaidGas(address, tx, { requiredUsdc = 0n, step } = {}) {
+  const wallet = { address, network:'Arc Testnet', chainId:ARC_CHAIN_ID, step };
+  const [balance, gasPrice, tokenBalance] = await Promise.all([
+    nativeBalance(address), publicClient.getGasPrice(), requiredUsdc > 0n ? usdcBalance(address) : null,
+  ]);
+  if (tokenBalance !== null && tokenBalance < requiredUsdc) {
     throw Object.assign(new Error('The funding wallet has insufficient USDC for this escrow step.'), {
       code:'wallet_usdc_insufficient', status:409,
+      walletError:{ ...wallet, requiredUsdcUnits:String(requiredUsdc), availableUsdcUnits:String(tokenBalance) },
     });
   }
-  const [balance, gasPrice] = await Promise.all([nativeBalance(address),publicClient.getGasPrice()]);
-  const tokenValue = requiredUsdc*10n**12n;
-  const directValue = tx.value ?? 0n;
-  const insufficientGas = () => Object.assign(new Error('The sending wallet needs more native Arc USDC to pay its own network gas.'), {
-    code:'wallet_gas_insufficient',status:409,
-  });
-  if (balance < 21_000n*gasPrice+directValue+tokenValue) throw insufficientGas();
+  // The contract exposes six-decimal USDC. Arc charges native value and gas in 18-decimal units.
+  const spendWei = requiredUsdc * 10n**12n + (tx.value ?? 0n);
+  const gasPlan = estimatedGas => calculateGasFundingPlan({ balance,estimatedGas,gasPrice,value:spendWei,reserveWei:0n });
+  const insufficientGas = (plan, estimateKind) => Object.assign(
+    new Error(`The ${step || 'transaction'} signer needs more native USDC for Arc Testnet gas.`), {
+      code:'wallet_gas_insufficient',status:409,
+      walletError:{ ...wallet, requiredGasWei:String(plan.gasLimit * plan.bufferedGasPrice),
+        availableGasWei:String(balance > spendWei ? balance - spendWei : 0n),
+        nativeBalanceWei:String(balance), requiredTotalWei:String(plan.requiredBalance), estimateKind },
+    },
+  );
   let estimatedGas;
   try {
     estimatedGas = await publicClient.estimateGas({ account:address, ...tx });
   } catch (error) {
-    error.stage='gas_estimation_failed';
+    if (arcRpcUnavailable(error)) throw error;
+    if (/insufficient funds/i.test(errorChain(error))) {
+      // Some providers skip simulation when the sender has no gas balance.
+      const floor = gasPlan(21_000n);
+      if (floor.topUpWei > 0n) throw insufficientGas(floor,'minimum');
+    }
+    Object.assign(error,{ stage:'gas_estimation_failed',walletError:wallet });
     throw error;
   }
-  const plan=calculateGasFundingPlan({balance,estimatedGas,gasPrice,value:directValue+tokenValue,reserveWei:0n});
-  if (plan.topUpWei > 0n) throw insufficientGas();
+  const plan = gasPlan(estimatedGas);
+  if (plan.topUpWei > 0n) throw insufficientGas(plan,'estimated');
   return plan;
 }
 
@@ -624,7 +639,7 @@ export async function resumeAndFund(p) {
     } else {
       const fund = buildFundCalldata({ jobId, expectedBudget: earningsWei });
       const tracked = p.track && await readStep(p.track.db, p.track.id, 'fund');
-      if (tracked && tracked.status !== 'reverted') {
+      if (tracked?.status === 'confirmed') {
         txs.fund = (await fundingLeg(p,p.creatorWallet,fund,'fund')).txHash;
       } else {
         txs.fund = await p.verifyLegacyFunding(jobId, earningsWei, p.fundTxHash);

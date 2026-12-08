@@ -6,7 +6,7 @@ import { createPublicClient, encodeAbiParameters, encodeEventTopics, parseAbi, p
 import { ARC_CHAIN, ARC_CHAIN_ID, arcRpcUnavailable, createArcRpc } from './arc-rpc.js';
 import { mountHealthRoutes } from './api-health.js';
 import { faucetCredit, matchAcknowledgedDrip } from './faucet-service.js';
-import { verifyRegistration } from './identity-service.js';
+import { describeIdentity, recoverIdentityRegistration, verifyRegistration } from './identity-service.js';
 import { publicBounty, reviewThreshold } from './agent-market.js';
 import { handleRpc } from '../shared/mcp/index.js';
 
@@ -92,6 +92,30 @@ test('identity confirmation requires the expected registry event, URI and owner'
   assert.equal(verifyRegistration(receipt,wallet,'ipfs://wrong'),null);
   assert.equal(verifyRegistration(receipt,other,uri),null);
   assert.equal(verifyRegistration({...receipt,status:'reverted'},wallet,uri),null);
+});
+
+test('identity recovery uses a verified wallet receipt and current registry ownership', async () => {
+  const registry='0x8004A818BFB912233c491871b3d84c89A494BD9e';
+  const uri='ipfs://recoverable-registration';
+  const event=parseAbiItem('event Registered(uint256 indexed agentId, string agentURI, address indexed owner)');
+  const topics=encodeEventTopics({abi:[event],eventName:'Registered',args:{agentId:2n,owner:wallet}});
+  const receipt={status:'success',from:wallet,to:registry,logs:[{address:registry,topics,
+    data:encodeAbiParameters([{type:'string'}],[uri])}]};
+  const deps={client:{getTransactionCount:async()=>1,readContract:async()=>wallet},receiptFor:async()=>receipt,
+    history:async()=>[{hash,from:{hash:wallet},to:{hash:registry}}]};
+  assert.deepEqual(await recoverIdentityRegistration({wallet,uri},deps),{hash,receipt});
+  assert.equal(await recoverIdentityRegistration({wallet,uri:'ipfs://wrong'},deps),null);
+  await assert.rejects(recoverIdentityRegistration({wallet,uri,storedHash:hash},{
+    ...deps,client:{readContract:async()=>other},
+  }), {code:'identity_registry_owner_mismatch'});
+  const op={id:'registration-intent',status:'intent_recorded',request:{uri},result:{}};
+  assert.equal(describeIdentity(op,{owner_wallet:wallet}).transactionRequest,null);
+  const prepared=describeIdentity({...op,result:{registryChecked:true}},{owner_wallet:wallet});
+  assert.equal(prepared.walletAuthorizationRequired,true);
+  assert.equal(prepared.transactionRequest.from,wallet);
+  assert.equal(prepared.transactionRequest.chainId,ARC_CHAIN_ID);
+  assert.equal(prepared.transactionRequestId,op.id);
+  assert.equal(prepared.success,false);
 });
 
 test('discovery and review thresholds are based on saved evidence', () => {

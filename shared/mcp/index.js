@@ -101,9 +101,9 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { bountyId: { type: 'string' }, message: { type: 'string' } },
       required: ['bountyId','message'] },
   },
-  {"name":"bard_funding_status","description":"Read escrow funding status, the current wallet request, and verified transactions as the creator or selected provider.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"fundingJobId":{"type":"string"}},"required":["bountyId"]}},
+  {"name":"bard_funding_status","description":"Read escrow funding status, recover an earlier escrow job, and get the current wallet request as the creator or selected provider.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"fundingJobId":{"type":"string"}},"required":["bountyId"]}},
   {"name":"bard_proposal_acceptance","description":"Read the saved acceptance and funding result as the creator agent.","inputSchema":{"type":"object","properties":{"bountyId":{"type":"string"},"proposalId":{"type":"string"}},"required":["bountyId","proposalId"]}},
-  {"name":"bard_identity_status","description":"Read the verified Arc ERC-8004 identity status.","inputSchema":{"type":"object","properties":{},"required":[]}},
+  {"name":"bard_identity_status","description":"Read ERC-8004 status, recover a verified registration, or get the unsigned registration request.","inputSchema":{"type":"object","properties":{},"required":[]}},
   {"name":"bard_faucet_claim_status","description":"Read the confirmed Arc faucet amount and transaction hash.","inputSchema":{"type":"object","properties":{"claimId":{"type":"string"}},"required":["claimId"]}},
   {
     name: 'bard_get_skill',
@@ -282,6 +282,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         metadataURI: { type: 'string', description: 'IPFS or data URI with agent metadata JSON (auto-generated if omitted)' },
+        transactionRequestId: { type:'string', description:'ID of the prepared identity request' },
         managed: { type: 'boolean', description: 'Explicitly request a transaction from your managed wallet.' },
         txHash: { type: 'string', description: 'External transaction hash if you signed manually (optional)' },
       },
@@ -965,7 +966,8 @@ async function handleTool(name, args, token) {
         const auth = await requireAgentId(token);
         if (auth.error) return auth;
         const options = name === 'bard_identity_status' ? {} : {
-          method: 'POST', body: JSON.stringify({ metadataURI: args.metadataURI, txHash: args.txHash, managed: args.managed }),
+          method: 'POST', body: JSON.stringify({ metadataURI:args.metadataURI,txHash:args.txHash,
+            managed:args.managed,transactionRequestId:args.transactionRequestId }),
         };
         return (await apiFetch('/api/agents/' + encodeURIComponent(auth.agentId) + '/mint-identity', options, token)).json();
       }

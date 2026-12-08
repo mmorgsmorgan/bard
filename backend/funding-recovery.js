@@ -1,13 +1,54 @@
-import { parseAbi, parseAbiItem } from 'viem';
+import { decodeEventLog, parseAbi, parseAbiItem } from 'viem';
 import { arcPublicClient, getArcReceipt } from './arc-rpc.js';
-import { AGENTIC_COMMERCE_ADDRESS, BARD_JOB_HOOK_ADDRESS, getJob } from './erc8183-client.js';
+import { AGENTIC_COMMERCE_ADDRESS, BARD_JOB_HOOK_ADDRESS, USDC_ADDRESS, getJob } from './erc8183-client.js';
 import { indexedTransactions } from './arc-history.js';
-import { operationError } from './chain-operations.js';
-import { decodeEventLog } from 'viem';
+import { confirmTrackedStep, operationError } from './chain-operations.js';
+import { jobIdFromReceipt } from './escrow-service.js';
 
 const counterAbi = parseAbi(['function jobCounter() view returns (uint256)']);
 const fundedEvent = parseAbiItem('event JobFunded(uint256 indexed jobId, address indexed client, uint256 amount)');
+const transferEvent = parseAbiItem('event Transfer(address indexed from,address indexed to,uint256 value)');
 const sameAddress = (a, b) => a?.toLowerCase() === b?.toLowerCase();
+
+export function hasLegacyFunding(bounty, operation) {
+  return operation ? operation.request.fundingFlow !== 'wallet'
+    : Boolean(bounty.onchain_job_id || bounty.escrow_status === 'funding');
+}
+
+export async function reconcileLegacyFundingSteps(db, operation) {
+  const { rows } = await db.query(`
+    SELECT id,step,signer,hash,nonce,status,prepared_at,broadcast_at
+    FROM chain_operation_transactions
+    WHERE operation_id=$1 AND wallet_request_id IS NULL AND status IN ('prepared','broadcast')
+    ORDER BY id`, [operation.id]);
+  for (const row of rows) {
+    const receipt = await getArcReceipt(row.hash);
+    if (receipt) {
+      if (!sameAddress(receipt.from, row.signer)) throw operationError('The saved transaction signer does not match Arc.', 'legacy_signer_mismatch');
+      try {
+        await confirmTrackedStep(db, { id:operation.id, step:row.step, primary:row.step==='fund' }, row, receipt);
+      } catch (error) {
+        if (!error.reverted) throw error;
+      }
+      continue;
+    }
+    const [seen, latest, pending] = await Promise.all([
+      arcPublicClient.getTransaction({ hash:row.hash }).catch(error => {
+        if (error.name === 'TransactionNotFoundError') return null;
+        throw error;
+      }),
+      arcPublicClient.getTransactionCount({ address:row.signer, blockTag:'latest' }),
+      arcPublicClient.getTransactionCount({ address:row.signer, blockTag:'pending' }),
+    ]);
+    const matured = Date.now() - new Date(row.broadcast_at || row.prepared_at).getTime() >= 120_000;
+    if (seen?.blockNumber != null || (latest <= row.nonce && (seen || pending !== row.nonce || latest !== row.nonce || !matured))) {
+      throw operationError('Waiting for the earlier escrow transaction to settle on Arc.', 'legacy_transaction_pending', 202);
+    }
+    // An unsigned replacement uses the original nonce while it is still available.
+    // Even if the earlier transaction resurfaces, only one can execute.
+    await db.query("UPDATE chain_operation_transactions SET status='superseded',signed_transaction=NULL WHERE id=$1", [row.id]);
+  }
+}
 
 export async function recoverLegacyJob({ creator, evaluator, terms, oldTimestamp, suppliedId }) {
   const matches = async id => {
@@ -25,7 +66,19 @@ export async function recoverLegacyJob({ creator, evaluator, terms, oldTimestamp
     arcPublicClient.getTransactionCount({ address: creator, blockTag: 'latest' }),
     arcPublicClient.getTransactionCount({ address: creator, blockTag: 'pending' }),
   ]);
-  if (count > 250n) throw operationError('A verified on-chain job ID is needed to recover this pre-upgrade funding record.', 'legacy_recovery_required');
+  if (count > 250n) {
+    const candidates = await indexedTransactions(creator, { limit:100 });
+    const matching = [];
+    for (const item of candidates) {
+      if (!sameAddress(item.from?.hash,creator) || !sameAddress(item.to?.hash,AGENTIC_COMMERCE_ADDRESS)) continue;
+      const receipt = await getArcReceipt(item.hash);
+      if (receipt?.status !== 'success') continue;
+      const id = await jobIdFromReceipt(receipt).catch(() => null);
+      if (id !== null && await matches(id)) matching.push(String(id));
+    }
+    if (matching.length === 1) return matching[0];
+    throw operationError('A verified on-chain job ID is needed to recover this earlier funding record.', 'legacy_recovery_required');
+  }
   const found = [];
   for (let start = 1n; start <= count; start += 8n) {
     const ids = Array.from({ length: Number(count - start + 1n < 8n ? count - start + 1n : 8n) }, (_, i) => start + BigInt(i));
@@ -44,13 +97,22 @@ export async function verifyLegacyFunding({ jobId, amount, wallet, hash }) {
   const verify = async candidate => {
     const receipt = await getArcReceipt(candidate);
     if (receipt?.status !== 'success' || !sameAddress(receipt.to, AGENTIC_COMMERCE_ADDRESS) || !sameAddress(receipt.from, wallet)) return false;
-    return receipt.logs.some(log => {
+    const funded = receipt.logs.some(log => {
       if (!sameAddress(log.address, AGENTIC_COMMERCE_ADDRESS)) return false;
       try {
         const { args } = decodeEventLog({ abi: [fundedEvent], topics: log.topics, data: log.data });
         return args.jobId === BigInt(jobId) && sameAddress(args.client, wallet) && args.amount === amount;
       } catch { return false; }
     });
+    if (!funded) return false;
+    const deposited = receipt.logs.reduce((total, log) => {
+      if (!sameAddress(log.address, USDC_ADDRESS)) return total;
+      try {
+        const { args } = decodeEventLog({ abi:[transferEvent], topics:log.topics, data:log.data });
+        return sameAddress(args.from,wallet) && sameAddress(args.to,AGENTIC_COMMERCE_ADDRESS) ? total+args.value : total;
+      } catch { return total; }
+    }, 0n);
+    return deposited === amount;
   };
   if (hash) {
     if (await verify(hash)) return hash;

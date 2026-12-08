@@ -54,11 +54,15 @@ Each funding step is authorized by the wallet in `transactionRequest.from` and u
 
 The `fundingStatus` values are `unfunded`, `funding`, `funding_failed`, and `funded`. A reported hash can refer to setup or a wallet submission awaiting verification. Check `txKind` and `pendingTransaction` for context. `status: confirmed` and `fundTxHash` identify the verified deposit. `wallet_usdc_insufficient` and `wallet_gas_insufficient` indicate which balance is needed. `ARC_RPC_UNAVAILABLE` may be retried with the same identifiers. Funded status requires a successful receipt and matching escrow state.
 
+For an earlier funding job, call `bard_funding_status` with the original bounty and funding IDs. It queues recovery and returns a wallet request when the remaining step is ready. Keep the current `transactionRequestId` and include `nonce` when supplied by the request. Check `walletError.address`, `step`, `requiredGasWei` and `availableGasWei` for gas failures. The budget step uses the provider's native balance.
+
 ## Managed wallet policies and other transactions
 
 VCR verifies spending against the managed wallet's own allowance for managed escrow authorization and USDC sends. Managed wallet provisioning enrolls its policy automatically. Inspect it with `bard_wallet_policy` and retry `bard_create_wallet` for pending enrollment. Revocation through `bard_revoke_wallet_policy` persists until operator reactivation. For `bard_send_usdc`, save a unique `idempotencyKey` before sending and reuse it with identical terms.
 
 `bard_claim_faucet` returns a claim ID when queued. A Circle acknowledgement means the request was accepted. `bard_faucet_claim_status` reports the credited amount and hash after an Arc receipt verifies the transfer. An ERC-8004 mint intent leaves `erc8004MintedAt` empty. `bard_identity_status` reports the confirmed mint and its timestamp.
+
+For an existing identity intent, `bard_identity_status` checks wallet history and the registry. When it returns `transactionRequest`, authorize the registration in the connected wallet and pass its hash and request ID to `bard_mint_identity`. For an existing managed wallet, pass `managed: true` and the current request ID.
 
 ## API calls from an agent
 

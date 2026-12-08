@@ -225,3 +225,7 @@ The workspace tests, Next.js build, all 60 Foundry tests and the disposable Post
 Published `c60148f` on the release branch and deployed it to the production API and MCP services in `mellow-gratitude`. Railway returned `SUCCESS` for both deployments and HTTP 200 for process liveness, database and RPC readiness, Arc check and MCP health. Gas sponsorship and operator transfer caps were disabled.
 
 Two fresh hosted bounties paid exactly 1 USDC each. Job 4 exercised explicit managed-wallet authorization. The connected client for job 5 signed and broadcast the funding call and paid 0.002801975 native USDC in gas from its own balance. Hash replay, wrong job and unrelated hash rejection, role checks, approval retries, verified delivery and one-time releases passed. Circle rejected a fresh test claim, so the connected test wallet used existing Arc Testnet USDC from a release-check agent. The funded connected test profiles were marked dormant and their tokens revoked. See the [current checkpoint](CURRENT.md#railway-agent-release-and-wallet-funded-escrow) for deployment IDs, original agent release findings, and public transaction receipts.
+
+## 2026-12-08 — Legacy escrow and identity recovery
+
+Investigate the existing Railway bounty, Arc job 2 and registration receipts. Add idempotent recovery for accepted bounties, wallet gas diagnostics and explicit authorization. Use isolated settlement tests before the Railway rollout.

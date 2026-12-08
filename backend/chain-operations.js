@@ -20,10 +20,19 @@ CREATE INDEX IF NOT EXISTS chain_operations_due ON chain_operations (available_a
 CREATE TABLE IF NOT EXISTS chain_operation_transactions (
   id BIGSERIAL PRIMARY KEY, operation_id UUID NOT NULL REFERENCES chain_operations(id),
   step TEXT NOT NULL, signer TEXT NOT NULL, hash TEXT UNIQUE NOT NULL, nonce INTEGER NOT NULL,
-  signed_transaction TEXT, status TEXT NOT NULL CHECK (status IN ('prepared','broadcast','confirmed','reverted')),
+  signed_transaction TEXT, status TEXT NOT NULL CHECK (status IN ('prepared','broadcast','confirmed','reverted','superseded')),
   prepared_at TIMESTAMPTZ NOT NULL DEFAULT now(), broadcast_at TIMESTAMPTZ, confirmed_at TIMESTAMPTZ,
   CHECK (status NOT IN ('prepared','broadcast') OR signed_transaction IS NOT NULL)
 );
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='chain_operation_transactions'::regclass
+       AND conname='chain_operation_transactions_status_check' AND pg_get_constraintdef(oid) NOT LIKE '%superseded%') THEN
+    ALTER TABLE chain_operation_transactions DROP CONSTRAINT chain_operation_transactions_status_check;
+    ALTER TABLE chain_operation_transactions ADD CONSTRAINT chain_operation_transactions_status_check
+      CHECK (status IN ('prepared','broadcast','confirmed','reverted','superseded'));
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS chain_operation_step ON chain_operation_transactions (operation_id, step, id DESC);
 ALTER TABLE chain_operation_transactions ADD COLUMN IF NOT EXISTS wallet_request_id UUID;
 CREATE UNIQUE INDEX IF NOT EXISTS chain_wallet_request ON chain_operation_transactions (wallet_request_id)
@@ -98,7 +107,9 @@ export async function assertSignerAvailable(db, address) {
 }
 
 export async function prepareTrackedStep(db, track, account, tx, plan) {
-  const nonce = await arcPublicClient.getTransactionCount({ address: account.address, blockTag: 'pending' });
+  const nextNonce = await arcPublicClient.getTransactionCount({ address: account.address, blockTag: 'pending' });
+  const nonce = track.nonce ?? nextNonce;
+  if (nonce !== nextNonce) throw operationError('The wallet nonce changed. Recheck escrow status before authorizing.', 'wallet_nonce_changed');
   const raw = await account.signTransaction({
     chainId: ARC_CHAIN_ID, type: 'legacy', nonce, to: tx.to, data: tx.data, value: tx.value,
     gas: plan.gasLimit, gasPrice: plan.bufferedGasPrice,
@@ -162,6 +173,6 @@ export async function broadcastTrackedStep(db, track, step) {
 export async function operationTransactions(db, id) {
   const { rows } = await db.query(`
     SELECT DISTINCT ON (step) step,hash,status,broadcast_at FROM chain_operation_transactions
-    WHERE operation_id=$1 ORDER BY step,id DESC`, [id]);
+    WHERE operation_id=$1 AND status<>'superseded' ORDER BY step,id DESC`, [id]);
   return rows;
 }

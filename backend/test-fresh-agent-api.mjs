@@ -6,7 +6,7 @@ import jwt from 'jsonwebtoken';
 import pg from 'pg';
 import { createServer } from 'node:http';
 import { privateKeyToAccount } from 'viem/accounts';
-import { createWalletClient, http, parseAbi } from 'viem';
+import { createWalletClient, http, keccak256, parseAbi } from 'viem';
 import { createVerifierApp } from '../vcr-service/app.js';
 import { readPolicyTemplate } from './vcr-policy.js';
 const sourceDatabase = process.env.BARD_TEST_DATABASE_URL;
@@ -286,12 +286,69 @@ try {
     const gasFailure=await waitFunding(id,buyer.token);
     assert.equal(gasFailure.data.code,'wallet_gas_insufficient',JSON.stringify(gasFailure.data));
     assert.equal(gasFailure.data.funded,false);
+    assert.equal(gasFailure.data.walletError.address.toLowerCase(),buyer.address.toLowerCase());
+    assert.equal(gasFailure.data.walletError.chainId,5042002);
+    assert.equal(gasFailure.data.walletError.step,'fund');
+    assert.equal(gasFailure.data.walletError.availableGasWei,'0');
+    assert.ok(BigInt(gasFailure.data.walletError.requiredGasWei)>0n);
+    assert.equal(gasFailure.data.walletAuthorizationRequired,false);
     await fixture.publicClient.request({method:'anvil_setBalance',params:[buyer.address,'0x'+gasBalance.toString(16)]});
-    await call('/api/bounties/' + id + '/fund',{},buyer.token);
+
+    // Emulate a pre-upgrade operation whose successful setup exists on Arc.
+    const fundingId = partial.data.fundingJobId;
+    const budget = await fixture.publicClient.getTransaction({hash:partial.data.completedTransactions.setBudget});
+    const providerSigner = await new LocalWalletProvider(pool).getAccount(seller.address);
+    const oldRaw = await providerSigner.signTransaction({
+      type:'legacy',chainId:5042002,nonce:budget.nonce,to:budget.to,data:budget.input,gas:200_000n,gasPrice:1n,
+    });
+    await pool.query(`INSERT INTO chain_operation_transactions(operation_id,step,signer,hash,nonce,signed_transaction,status,prepared_at)
+      VALUES($1,'setBudget',$2,$3,$4,$5,'prepared',now()-interval '3 minutes')`,
+      [fundingId,seller.address.toLowerCase(),keccak256(oldRaw),budget.nonce,oldRaw]);
+    await pool.query(`UPDATE chain_operations SET request=request-'fundingFlow'-'proposalId',
+      result='{}',available_at=now() WHERE id=$1`,[fundingId]);
+    const counterAbi = parseAbi(['function jobCounter() view returns (uint256)']);
+    const jobCount = () => fixture.publicClient.readContract({address:fixture.commerce,abi:counterAbi,functionName:'jobCounter'});
+    const totalJobs = await jobCount();
+    await Promise.all(Array.from({length:6},()=>call('/api/bounties/'+id+'/fund',undefined,buyer.token)));
+    const migrated = await waitFunding(id,buyer.token);
+    assert.equal(migrated.data.fundingJobId,fundingId);
+    assert.equal(migrated.data.onchainJobId,partial.data.onchainJobId);
+    assert.equal(migrated.data.transactionRequest.step,'fund');
+    assert.ok(migrated.data.legacyRecovery.migratedAt);
+    assert.deepEqual(migrated.data.completedTransactions,partial.data.completedTransactions);
+    assert.equal((await pool.query("SELECT count(*)::int AS count FROM escrow_events WHERE bounty_id=$1 AND event_type='wallet_funding_migrated'",[id])).rows[0].count,1);
+    const archived = (await pool.query('SELECT status,signed_transaction FROM chain_operation_transactions WHERE hash=$1',
+      [keccak256(oldRaw)])).rows[0];
+    assert.deepEqual(archived,{status:'superseded',signed_transaction:null});
+    assert.equal(await jobCount(),totalJobs);
+    assert.equal(await fixture.balance(fixture.commerce),0n);
+
+    server.kill('SIGTERM');
+    if (server.exitCode === null) await once(server,'exit');
+    server = startServer();
+    server.stdout.on('data',b => { logs += b; });
+    server.stderr.on('data',b => { logs += b; });
+    ready=false;
+    for(let i=0;i<80;i++) {
+      try { ready=(await call('/api/agents')).status===200; } catch {}
+      if(ready) break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.ok(ready,logs);
+    const afterRestart = await waitFunding(id,buyer.token);
+    assert.equal(afterRestart.data.transactionRequestId,migrated.data.transactionRequestId);
+    await pool.query(`UPDATE chain_operations SET result=jsonb_set(result,'{walletRequest,expiresAt}',to_jsonb($2::text))
+      WHERE id=$1`,[fundingId,new Date(Date.now()-1000).toISOString()]);
     const priorQuote = await waitFunding(id,buyer.token);
     const priorRequest = priorQuote.data.transactionRequest;
     assert.equal(priorQuote.data.status,'awaiting_wallet', JSON.stringify(priorQuote.data));
     assert.equal(priorRequest.step,'fund');
+    assert.notEqual(priorRequest.id,migrated.data.transactionRequestId);
+    assert.equal((await waitFunding(id,buyer.token)).data.transactionRequestId,priorRequest.id);
+    assert.equal(await jobCount(),totalJobs);
+    assert.equal((await call('/api/bounties/'+id+'/fund',{
+      fundingJobId:fundingId,transactionRequestId:migrated.data.transactionRequestId,authorizeManaged:true,
+    },buyer.token)).data.code,'wallet_request_mismatch');
     const signer = await new LocalWalletProvider(pool).getAccount(buyer.address);
     const client = createWalletClient({account:signer, chain:fixture.publicClient.chain, transport:http(env.ARC_TESTNET_RPC)});
     const approveAbi = parseAbi(['function approve(address spender,uint256 amount) returns (bool)']);
